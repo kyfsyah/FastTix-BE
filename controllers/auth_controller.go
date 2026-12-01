@@ -1,7 +1,10 @@
 package controllers
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"math"
 	"os"
@@ -216,10 +219,22 @@ func Login(c *fiber.Ctx) error {
 	user.Role = strings.ToLower(strings.TrimSpace(user.Role))
 
 	// Buat access token dan refresh token
-	accessToken, refreshToken, err := generateTokens(user)
+	accessToken, refreshToken, refreshExpiresAt, err := generateTokens(user)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal membuat sesi autentikasi",
+		})
+	}
+
+	// Simpan hash SHA-256 dari refresh token ke database
+	refreshTokenRecord := models.RefreshToken{
+		UserID:    user.ID,
+		TokenHash: hashRefreshToken(refreshToken),
+		ExpiresAt: refreshExpiresAt,
+	}
+	if err := config.DB.WithContext(c.UserContext()).Create(&refreshTokenRecord).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menyimpan sesi autentikasi",
 		})
 	}
 
@@ -231,6 +246,8 @@ func Login(c *fiber.Ctx) error {
 	})
 }
 
+var errRefreshTokenAlreadyUsed = errors.New("refresh token sudah digunakan atau dicabut")
+
 // RefreshToken - POST /api/refresh (Menukar refresh token lama dengan access token baru)
 func RefreshToken(c *fiber.Ctx) error {
 	req := new(models.RefreshRequest)
@@ -240,6 +257,8 @@ func RefreshToken(c *fiber.Ctx) error {
 		})
 	}
 
+	rawRefreshToken := strings.TrimSpace(req.RefreshToken)
+
 	secretKey, err := getJWTSecret()
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -248,7 +267,7 @@ func RefreshToken(c *fiber.Ctx) error {
 	}
 
 	// Parsing refresh token dengan validasi ketat algoritma HS256 dan kewajiban klaim exp
-	token, err := jwt.Parse(strings.TrimSpace(req.RefreshToken), func(token *jwt.Token) (interface{}, error) {
+	token, err := jwt.Parse(rawRefreshToken, func(token *jwt.Token) (interface{}, error) {
 		if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
 			return nil, errors.New("algoritma signing tidak valid")
 		}
@@ -295,6 +314,29 @@ func RefreshToken(c *fiber.Ctx) error {
 		})
 	}
 
+	// Hitung SHA-256 hash dan verifikasi token pada database
+	tokenHash := hashRefreshToken(rawRefreshToken)
+	var storedToken models.RefreshToken
+	if err := config.DB.WithContext(c.UserContext()).
+		Where("token_hash = ?", tokenHash).
+		First(&storedToken).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+				Message: "Refresh token tidak valid atau tidak terdaftar",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Terjadi kesalahan pada server saat memverifikasi refresh token",
+		})
+	}
+
+	now := time.Now()
+	if storedToken.UserID != userID || storedToken.RevokedAt != nil || !storedToken.ExpiresAt.After(now) {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Refresh token telah dicabut atau kadaluarsa",
+		})
+	}
+
 	// Ambil data dan role pengguna terbaru langsung dari database
 	var user models.User
 	err = config.DB.WithContext(c.UserContext()).Table("users").
@@ -317,8 +359,43 @@ func RefreshToken(c *fiber.Ctx) error {
 	user.Role = strings.ToLower(strings.TrimSpace(user.Role))
 
 	// Buat access token & refresh token baru
-	newAccessToken, newRefreshToken, err := generateTokens(user)
+	newAccessToken, newRefreshToken, newRefreshExpiresAt, err := generateTokens(user)
 	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memperbarui sesi autentikasi",
+		})
+	}
+
+	// Rotasi atomik dalam transaksi: cabut token lama dan simpan hash token baru
+	err = config.DB.WithContext(c.UserContext()).Transaction(func(tx *gorm.DB) error {
+		revokedAt := time.Now()
+		res := tx.Model(&models.RefreshToken{}).
+			Where("id = ? AND revoked_at IS NULL AND expires_at > ?", storedToken.ID, revokedAt).
+			Update("revoked_at", revokedAt)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errRefreshTokenAlreadyUsed
+		}
+
+		newTokenRecord := models.RefreshToken{
+			UserID:    user.ID,
+			TokenHash: hashRefreshToken(newRefreshToken),
+			ExpiresAt: newRefreshExpiresAt,
+		}
+		if err := tx.Create(&newTokenRecord).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errRefreshTokenAlreadyUsed) {
+			return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+				Message: "Refresh token telah digunakan atau dicabut",
+			})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal memperbarui sesi autentikasi",
 		})
@@ -328,6 +405,44 @@ func RefreshToken(c *fiber.Ctx) error {
 		Message:      "Token berhasil diperbarui",
 		Token:        newAccessToken,
 		RefreshToken: newRefreshToken,
+	})
+}
+
+// Logout - POST /api/logout (Mencabut refresh token aktif)
+func Logout(c *fiber.Ctx) error {
+	req := new(models.RefreshRequest)
+	if err := c.BodyParser(req); err != nil || strings.TrimSpace(req.RefreshToken) == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format request tidak valid atau refresh_token kosong",
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	tokenHash := hashRefreshToken(strings.TrimSpace(req.RefreshToken))
+	now := time.Now()
+
+	res := config.DB.WithContext(c.UserContext()).
+		Model(&models.RefreshToken{}).
+		Where("token_hash = ? AND revoked_at IS NULL AND expires_at > ?", tokenHash, now).
+		Update("revoked_at", now)
+	if res.Error != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Terjadi kesalahan pada server saat memproses logout",
+		})
+	}
+	if res.RowsAffected == 0 {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Refresh token tidak valid, sudah dicabut, atau telah kadaluarsa",
+		})
+	}
+
+	return c.JSON(models.SuccessResponse{
+		Message: "Logout berhasil",
 	})
 }
 
@@ -352,10 +467,15 @@ func getRefreshExpDuration() time.Duration {
 	return 7 * 24 * time.Hour // default 7 hari
 }
 
-func generateTokens(user models.User) (string, string, error) {
+func hashRefreshToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func generateTokens(user models.User) (string, string, time.Time, error) {
 	secretKey, err := getJWTSecret()
 	if err != nil {
-		return "", "", err
+		return "", "", time.Time{}, err
 	}
 
 	now := time.Now()
@@ -374,23 +494,29 @@ func generateTokens(user models.User) (string, string, error) {
 
 	accessString, err := accessToken.SignedString([]byte(secretKey))
 	if err != nil {
-		return "", "", err
+		return "", "", time.Time{}, err
 	}
 
-	// 2. Refresh Token (hanya user_id & token_type, masa aktif default 7 hari)
+	// 2. Refresh Token (user_id, token_type, dan jti acak agar token_hash unik; masa aktif default 7 hari)
+	jtiBytes := make([]byte, 16)
+	if _, err := rand.Read(jtiBytes); err != nil {
+		return "", "", time.Time{}, err
+	}
+	refreshExpiresAt := now.Add(getRefreshExpDuration())
 	refreshToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"user_id":    user.ID,
 		"token_type": "refresh",
+		"jti":        hex.EncodeToString(jtiBytes),
 		"iat":        now.Unix(),
-		"exp":        now.Add(getRefreshExpDuration()).Unix(),
+		"exp":        refreshExpiresAt.Unix(),
 	})
 
 	refreshString, err := refreshToken.SignedString([]byte(secretKey))
 	if err != nil {
-		return "", "", err
+		return "", "", time.Time{}, err
 	}
 
-	return accessString, refreshString, nil
+	return accessString, refreshString, refreshExpiresAt, nil
 }
 
 func Profile(c *fiber.Ctx) error {

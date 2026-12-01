@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"fasttix-backend/models"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -206,5 +207,33 @@ func TestExtractUserIDFromClaims(t *testing.T) {
 					tc.name, id, ok, tc.expectedID, tc.expectedOK)
 			}
 		})
+	}
+}
+
+func TestHashRefreshToken(t *testing.T) {
+	token1 := "sample.refresh.token.1"
+	token2 := "sample.refresh.token.2"
+
+	hash1 := hashRefreshToken(token1)
+	hash1Again := hashRefreshToken(token1)
+	hash2 := hashRefreshToken(token2)
+
+	if len(hash1) != 64 {
+		t.Errorf("expected SHA-256 hex length 64, got %d", len(hash1))
+	}
+	if hash1 == token1 {
+		t.Errorf("expected hashed token to differ from raw token")
+	}
+	if hash1 != hash1Again {
+		t.Errorf("expected deterministic hash for identical input")
+	}
+	if hash1 == hash2 {
+		t.Errorf("expected different hashes for different tokens")
+	}
+}
+
+func TestRefreshTokenModelTableName(t *testing.T) {
+	if got := (models.RefreshToken{}).TableName(); got != "refresh_tokens" {
+		t.Errorf("expected TableName() = %q, got %q", "refresh_tokens", got)
 	}
 }
