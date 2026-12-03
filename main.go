@@ -40,7 +40,7 @@ func main() {
 	// Port configuration
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = "8080"
+		port = "8081"
 	}
 
 	// Start server

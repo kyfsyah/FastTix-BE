@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -14,6 +15,24 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/gorm"
 )
+
+// AuthenticatedUser merepresentasikan hasil verifikasi access token dan data pengguna terbaru dari database.
+type AuthenticatedUser struct {
+	User   *models.User
+	Claims jwt.MapClaims
+	UserID int
+	Role   string
+}
+
+// AuthError merepresentasikan error autentikasi beserta status HTTP yang sesuai.
+type AuthError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *AuthError) Error() string {
+	return e.Message
+}
 
 // IsGlobalAdmin memeriksa apakah role pengguna adalah admin atau superadmin pada tingkat platform global.
 // Hanya role 'admin' dan 'superadmin' yang sah.
@@ -60,29 +79,31 @@ func ExtractUserIDFromClaims(claims jwt.MapClaims) (int, bool) {
 	return 0, false
 }
 
-// Protected memvalidasi access token JWT, memastikan algoritma HS256, klaim exp,
-// token_type access, dan memverifikasi identitas serta role terbaru dari database.
-func Protected(c *fiber.Ctx) error {
-	authHeader := c.Get("Authorization")
+// VerifyAccessToken memvalidasi access token JWT secara ketat (HS256, klaim exp, token_type access, user_id > 0)
+// serta memverifikasi keberadaan dan role terbaru pengguna dari database.
+func VerifyAccessToken(ctx context.Context, authHeader string) (*AuthenticatedUser, *AuthError) {
 	if authHeader == "" {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Missing Token",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Missing Token",
+		}
 	}
 
 	parts := strings.Split(authHeader, " ")
 	if len(parts) != 2 || parts[0] != "Bearer" || strings.TrimSpace(parts[1]) == "" {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Invalid Token Format",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Invalid Token Format",
+		}
 	}
 
 	tokenString := strings.TrimSpace(parts[1])
 	secretKey := strings.TrimSpace(os.Getenv("JWT_SECRET"))
 	if secretKey == "" {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Internal server error: Konfigurasi keamanan belum diatur",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusInternalServerError,
+			Message:    "Internal server error: Konfigurasi keamanan belum diatur",
+		}
 	}
 
 	// Parsing token dengan pembatasan ketat hanya pada algoritma HS256 dan kewajiban klaim exp
@@ -94,49 +115,55 @@ func Protected(c *fiber.Ctx) error {
 	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 
 	if err != nil || !token.Valid {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Token tidak valid atau telah kadaluarsa",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Token tidak valid atau telah kadaluarsa",
+		}
 	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok || !token.Valid {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Klaim token tidak valid",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Klaim token tidak valid",
+		}
 	}
 
 	// Wajibkan klaim exp
 	if expVal, ok := claims["exp"]; !ok || expVal == nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Token wajib memiliki masa kadaluarsa (exp)",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Token wajib memiliki masa kadaluarsa (exp)",
+		}
 	}
 
 	// Pastikan jenis token adalah access token
 	tokenType, ok := claims["token_type"].(string)
 	if !ok || tokenType != "access" {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Token yang digunakan bukan access token",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Token yang digunakan bukan access token",
+		}
 	}
 
 	userID, hasUserID := ExtractUserIDFromClaims(claims)
 	if !hasUserID || userID <= 0 {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-			Message: "Unauthorized: Klaim identitas pengguna tidak valid",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusUnauthorized,
+			Message:    "Unauthorized: Klaim identitas pengguna tidak valid",
+		}
 	}
 
 	// Wajibkan koneksi database aktif untuk verifikasi role terkini
 	if config.DB == nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Internal server error: Layanan database tidak tersedia",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusInternalServerError,
+			Message:    "Internal server error: Layanan database tidak tersedia",
+		}
 	}
 
 	var user models.User
-	err = config.DB.WithContext(c.UserContext()).
+	err = config.DB.WithContext(ctx).
 		Table("users").
 		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role").
 		Joins("JOIN roles ON roles.id = users.role_id").
@@ -145,22 +172,42 @@ func Protected(c *fiber.Ctx) error {
 
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
-				Message: "Unauthorized: Pengguna tidak ditemukan",
-			})
+			return nil, &AuthError{
+				StatusCode: fiber.StatusUnauthorized,
+				Message:    "Unauthorized: Pengguna tidak ditemukan",
+			}
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Terjadi kesalahan pada server saat memverifikasi sesi",
-		})
+		return nil, &AuthError{
+			StatusCode: fiber.StatusInternalServerError,
+			Message:    "Terjadi kesalahan pada server saat memverifikasi sesi",
+		}
 	}
 
 	freshRole := strings.ToLower(strings.TrimSpace(user.Role))
 
+	return &AuthenticatedUser{
+		User:   &user,
+		Claims: claims,
+		UserID: user.ID,
+		Role:   freshRole,
+	}, nil
+}
+
+// Protected memvalidasi access token JWT, memastikan algoritma HS256, klaim exp,
+// token_type access, dan memverifikasi identitas serta role terbaru dari database.
+func Protected(c *fiber.Ctx) error {
+	authUser, authErr := VerifyAccessToken(c.UserContext(), c.Get("Authorization"))
+	if authErr != nil {
+		return c.Status(authErr.StatusCode).JSON(models.ErrorResponse{
+			Message: authErr.Message,
+		})
+	}
+
 	// Simpan data otentikasi standar ke Fiber Locals
-	c.Locals("user", claims)
-	c.Locals("userID", user.ID)
-	c.Locals("userRole", freshRole)
-	c.Locals("currentUser", &user)
+	c.Locals("user", authUser.Claims)
+	c.Locals("userID", authUser.UserID)
+	c.Locals("userRole", authUser.Role)
+	c.Locals("currentUser", authUser.User)
 
 	return c.Next()
 }

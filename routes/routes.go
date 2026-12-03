@@ -1,20 +1,44 @@
 package routes
 
 import (
+	"time"
+
 	"fasttix-backend/controllers"
 	"fasttix-backend/middleware"
+	"fasttix-backend/models"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/limiter"
 )
+
+func newAuthRateLimiter(max int, expiration time.Duration) fiber.Handler {
+	return limiter.New(limiter.Config{
+		Max:        max,
+		Expiration: expiration,
+		KeyGenerator: func(c *fiber.Ctx) string {
+			return c.IP()
+		},
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
+				Message: "Terlalu banyak permintaan. Silakan coba lagi nanti.",
+			})
+		},
+	})
+}
 
 func SetupRoutes(app *fiber.App) {
 	api := app.Group("/api")
 
+	registerLimiter := newAuthRateLimiter(5, time.Minute)
+	loginLimiter := newAuthRateLimiter(5, time.Minute)
+	refreshLimiter := newAuthRateLimiter(10, time.Minute)
+	logoutLimiter := newAuthRateLimiter(10, time.Minute)
+
 	// Auth routes
-	api.Post("/register", controllers.Register)
-	api.Post("/login", controllers.Login)
-	api.Post("/refresh", controllers.RefreshToken)
-	api.Post("/logout", controllers.Logout)
+	api.Post("/register", registerLimiter, controllers.Register)
+	api.Post("/login", loginLimiter, controllers.Login)
+	api.Post("/refresh", refreshLimiter, controllers.RefreshToken)
+	api.Post("/logout", logoutLimiter, controllers.Logout)
 	api.Get("/profile", middleware.Protected, controllers.Profile)
 
 	// Singer routes

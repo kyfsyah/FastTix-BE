@@ -1,14 +1,25 @@
 package middleware
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"fasttix-backend/config"
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v5"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestIsGlobalAdmin(t *testing.T) {
@@ -320,4 +331,290 @@ func TestProtectedMiddleware_EdgeCases(t *testing.T) {
 	if resp.StatusCode != fiber.StatusInternalServerError {
 		t.Errorf("expected 500 when database is nil, got %d", resp.StatusCode)
 	}
+}
+
+type mockUserRow struct {
+	ID     int64
+	Nama   string
+	Email  string
+	NoHP   string
+	RoleID int64
+	Role   string
+}
+
+type mockAuthDBState struct {
+	user       *mockUserRow
+	queryErr   error
+	queryCount int64
+}
+
+var mockDriverCounter atomic.Int64
+
+type mockAuthDriver struct {
+	state *mockAuthDBState
+}
+
+func (d *mockAuthDriver) Open(name string) (driver.Conn, error) {
+	return &mockAuthConn{state: d.state}, nil
+}
+
+type mockAuthConn struct {
+	state *mockAuthDBState
+}
+
+func (c *mockAuthConn) Prepare(query string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *mockAuthConn) Close() error              { return nil }
+func (c *mockAuthConn) Begin() (driver.Tx, error) { return nil, errors.New("not implemented") }
+
+func (c *mockAuthConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &mockStringRows{cols: []string{"version"}, val: "PostgreSQL 15.0"}, nil
+	}
+
+	atomic.AddInt64(&c.state.queryCount, 1)
+	if c.state.queryErr != nil {
+		return nil, c.state.queryErr
+	}
+	return &mockUserRows{user: c.state.user}, nil
+}
+
+type mockStringRows struct {
+	cols []string
+	val  string
+	done bool
+}
+
+func (r *mockStringRows) Columns() []string { return r.cols }
+func (r *mockStringRows) Close() error      { return nil }
+func (r *mockStringRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
+}
+
+type mockUserRows struct {
+	user *mockUserRow
+	done bool
+}
+
+func (r *mockUserRows) Columns() []string {
+	return []string{"id", "nama", "email", "no_hp", "role_id", "role"}
+}
+func (r *mockUserRows) Close() error { return nil }
+func (r *mockUserRows) Next(dest []driver.Value) error {
+	if r.done || r.user == nil {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.user.ID
+	dest[1] = r.user.Nama
+	dest[2] = r.user.Email
+	dest[3] = r.user.NoHP
+	dest[4] = r.user.RoleID
+	dest[5] = r.user.Role
+	return nil
+}
+
+func setupMockAuthDB(t *testing.T, state *mockAuthDBState) {
+	t.Helper()
+	driverName := fmt.Sprintf("mock_auth_pg_%d", mockDriverCounter.Add(1))
+	sql.Register(driverName, &mockAuthDriver{state: state})
+
+	sqlDB, err := sql.Open(driverName, "")
+	if err != nil {
+		t.Fatalf("failed to open mock sql.DB: %v", err)
+	}
+
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("failed to open mock gorm.DB: %v", err)
+	}
+
+	prevDB := config.DB
+	config.DB = gormDB
+	t.Cleanup(func() {
+		config.DB = prevDB
+		_ = sqlDB.Close()
+	})
+}
+
+func TestProtectedAndVerifyAccessToken_WithDatabase(t *testing.T) {
+	secret := "test-secret-key-for-jwt-testing-123456"
+	t.Setenv("JWT_SECRET", secret)
+
+	signHS256 := func(claims jwt.MapClaims) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+		s, err := tok.SignedString([]byte(secret))
+		if err != nil {
+			t.Fatalf("failed to sign token: %v", err)
+		}
+		return s
+	}
+
+	t.Run("Valid access token with fresh DB role and user", func(t *testing.T) {
+		state := &mockAuthDBState{
+			user: &mockUserRow{ID: 7, Nama: "Budi", Email: "budi@fasttix.id", NoHP: "081234567890", RoleID: 2, Role: "admin"},
+		}
+		setupMockAuthDB(t, state)
+
+		var gotRole string
+		var gotUserID int
+		app := fiber.New()
+		app.Get("/protected", Protected, func(c *fiber.Ctx) error {
+			gotRole, _ = c.Locals("userRole").(string)
+			gotUserID, _ = c.Locals("userID").(int)
+			return c.SendStatus(fiber.StatusOK)
+		})
+
+		tokenStr := signHS256(jwt.MapClaims{
+			"user_id":    7,
+			"role":       "admin",
+			"token_type": "access",
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		})
+		req := httptest.NewRequest("GET", "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenStr)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		if gotUserID != 7 || gotRole != "admin" {
+			t.Errorf("expected (7, admin), got (%d, %q)", gotUserID, gotRole)
+		}
+	})
+
+	t.Run("Role changed in DB overrides JWT claim", func(t *testing.T) {
+		state := &mockAuthDBState{
+			user: &mockUserRow{ID: 8, Nama: "ExAdmin", Email: "ex@fasttix.id", NoHP: "081234567890", RoleID: 3, Role: "customer"},
+		}
+		setupMockAuthDB(t, state)
+
+		var gotRole string
+		app := fiber.New()
+		app.Get("/protected", Protected, AdminOnly, func(c *fiber.Ctx) error {
+			gotRole, _ = c.Locals("userRole").(string)
+			return c.SendStatus(fiber.StatusOK)
+		})
+
+		// JWT claim masih 'admin', tapi DB sudah turun ke 'customer'
+		tokenStr := signHS256(jwt.MapClaims{
+			"user_id":    8,
+			"role":       "admin",
+			"token_type": "access",
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		})
+		req := httptest.NewRequest("GET", "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenStr)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden after role demotion in DB, got %d (gotRole=%q)", resp.StatusCode, gotRole)
+		}
+
+		// VerifyAccessToken langsung juga mengembalikan role 'customer'
+		authUser, authErr := VerifyAccessToken(context.Background(), "Bearer "+tokenStr)
+		if authErr != nil {
+			t.Fatalf("unexpected authErr: %v", authErr)
+		}
+		if authUser.Role != "customer" {
+			t.Errorf("expected DB role 'customer', got %q", authUser.Role)
+		}
+	})
+
+	t.Run("User not found in DB returns 401", func(t *testing.T) {
+		state := &mockAuthDBState{user: nil}
+		setupMockAuthDB(t, state)
+
+		app := fiber.New()
+		app.Get("/protected", Protected, func(c *fiber.Ctx) error {
+			return c.SendStatus(fiber.StatusOK)
+		})
+
+		tokenStr := signHS256(jwt.MapClaims{
+			"user_id":    999,
+			"role":       "admin",
+			"token_type": "access",
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		})
+		req := httptest.NewRequest("GET", "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenStr)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("expected 401 when user not found in DB, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("Database query failure returns 500", func(t *testing.T) {
+		state := &mockAuthDBState{queryErr: errors.New("connection refused")}
+		setupMockAuthDB(t, state)
+
+		app := fiber.New()
+		app.Get("/protected", Protected, func(c *fiber.Ctx) error {
+			return c.SendStatus(fiber.StatusOK)
+		})
+
+		tokenStr := signHS256(jwt.MapClaims{
+			"user_id":    1,
+			"role":       "admin",
+			"token_type": "access",
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		})
+		req := httptest.NewRequest("GET", "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenStr)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusInternalServerError {
+			t.Errorf("expected 500 when DB query fails, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("Invalid user_id in claims returns 401", func(t *testing.T) {
+		state := &mockAuthDBState{
+			user: &mockUserRow{ID: 1, Nama: "Admin", Email: "a@fasttix.id", RoleID: 1, Role: "admin"},
+		}
+		setupMockAuthDB(t, state)
+
+		invalidClaims := []jwt.MapClaims{
+			{"user_id": 0, "role": "admin", "token_type": "access", "exp": time.Now().Add(time.Hour).Unix()},
+			{"user_id": -5, "role": "admin", "token_type": "access", "exp": time.Now().Add(time.Hour).Unix()},
+			{"user_id": "abc", "role": "admin", "token_type": "access", "exp": time.Now().Add(time.Hour).Unix()},
+			{"role": "admin", "token_type": "access", "exp": time.Now().Add(time.Hour).Unix()},
+		}
+		for i, cl := range invalidClaims {
+			tokenStr := signHS256(cl)
+			_, authErr := VerifyAccessToken(context.Background(), "Bearer "+tokenStr)
+			if authErr == nil || authErr.StatusCode != fiber.StatusUnauthorized {
+				t.Errorf("case %d: expected 401 for invalid user_id, got %+v", i, authErr)
+			}
+		}
+	})
+
+	t.Run("Non-HS256 HS384 rejected", func(t *testing.T) {
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS384, jwt.MapClaims{
+			"user_id":    1,
+			"token_type": "access",
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		})
+		str, _ := tok.SignedString([]byte(secret))
+		_, authErr := VerifyAccessToken(context.Background(), "Bearer "+str)
+		if authErr == nil || authErr.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("expected 401 for HS384 token, got %+v", authErr)
+		}
+	})
 }

@@ -225,7 +225,6 @@ func UpdateEventCategory(c *fiber.Ctx) error {
 		})
 	}
 
-
 	if req.NamaKategori == nil && req.Slug == nil && req.Deskripsi == nil {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Message: "Minimal satu field harus dikirim untuk diperbarui",

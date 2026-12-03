@@ -3,7 +3,6 @@ package controllers
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"fasttix-backend/middleware"
 	"fasttix-backend/models"
 	"github.com/gofiber/fiber/v2"
-	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/gorm"
 )
 
@@ -25,28 +23,16 @@ var validEventStatuses = map[string]bool{
 }
 
 func getAuthUser(c *fiber.Ctx) (userID int, role string) {
-	if r, ok := c.Locals("userRole").(string); ok && r != "" {
-		role = r
+	id, okID := c.Locals("userID").(int)
+	r, okRole := c.Locals("userRole").(string)
+	if !okID || id <= 0 || !okRole {
+		return 0, ""
 	}
-	if id, ok := c.Locals("userID").(int); ok && id > 0 {
-		userID = id
+	cleanRole := strings.ToLower(strings.TrimSpace(r))
+	if cleanRole == "" {
+		return 0, ""
 	}
-
-	if userID == 0 || role == "" {
-		if claims, ok := c.Locals("user").(jwt.MapClaims); ok {
-			if role == "" {
-				if r, ok := claims["role"].(string); ok {
-					role = strings.ToLower(strings.TrimSpace(r))
-				}
-			}
-			if userID == 0 {
-				if id, ok := middleware.ExtractUserIDFromClaims(claims); ok {
-					userID = id
-				}
-			}
-		}
-	}
-	return userID, role
+	return id, cleanRole
 }
 
 // tryGetAuthUser mencoba membaca identitas pengguna dari Locals atau Authorization Bearer token secara opsional (untuk endpoint publik).
@@ -56,34 +42,17 @@ func tryGetAuthUser(c *fiber.Ctx) (userID int, role string) {
 		return userID, role
 	}
 
-	authHeader := c.Get("Authorization")
-	if authHeader != "" {
-		parts := strings.Split(authHeader, " ")
-		if len(parts) == 2 && parts[0] == "Bearer" && strings.TrimSpace(parts[1]) != "" {
-			secretKey := strings.TrimSpace(os.Getenv("JWT_SECRET"))
-			if secretKey != "" {
-				token, err := jwt.Parse(strings.TrimSpace(parts[1]), func(token *jwt.Token) (interface{}, error) {
-					if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-						return nil, fmt.Errorf("unexpected signing method")
-					}
-					return []byte(secretKey), nil
-				})
-				if err == nil && token.Valid {
-					if claims, ok := token.Claims.(jwt.MapClaims); ok {
-						if tokenType, ok := claims["token_type"].(string); ok && tokenType == "access" {
-							if id, ok := middleware.ExtractUserIDFromClaims(claims); ok {
-								userID = id
-							}
-							if r, ok := claims["role"].(string); ok {
-								role = strings.ToLower(strings.TrimSpace(r))
-							}
-						}
-					}
-				}
-			}
-		}
+	authHeader := strings.TrimSpace(c.Get("Authorization"))
+	if authHeader == "" {
+		return 0, ""
 	}
-	return userID, role
+
+	authUser, authErr := middleware.VerifyAccessToken(c.UserContext(), authHeader)
+	if authErr != nil || authUser == nil || authUser.UserID <= 0 || authUser.Role == "" {
+		return 0, ""
+	}
+
+	return authUser.UserID, authUser.Role
 }
 
 // verifyOrganizerMemberAccess memvalidasi bahwa user merupakan member aktif dari organizer yang berstatus aktif,
@@ -472,7 +441,7 @@ func GetEvents(c *fiber.Ctx) error {
 	userID, userRole := tryGetAuthUser(c)
 	statusParam := strings.ToLower(strings.TrimSpace(c.Query("status")))
 
-	if middleware.IsGlobalAdmin(userRole) {
+	if userID > 0 && middleware.IsGlobalAdmin(userRole) {
 		// Global Admin dapat melihat semua event atau filter status yang diminta
 		if statusParam != "" {
 			query = query.Where("status = ?", statusParam)
@@ -560,7 +529,7 @@ func GetEventByID(c *fiber.Ctx) error {
 	if event.Status == "draft" {
 		userID, userRole := tryGetAuthUser(c)
 		allowed := false
-		if middleware.IsGlobalAdmin(userRole) {
+		if userID > 0 && middleware.IsGlobalAdmin(userRole) {
 			allowed = true
 		} else if userRole == "organizer" && userID > 0 && event.OrganizerID != nil {
 			var count int64
