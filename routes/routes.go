@@ -68,4 +68,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/event-categories", middleware.Protected, middleware.AdminOnly, controllers.CreateEventCategory)
 	api.Put("/event-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateEventCategory)
 	api.Delete("/event-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteEventCategory)
+
+	// Ticket Category routes
+	api.Get("/ticket-categories", controllers.GetAllTicketCategories)
+	api.Get("/ticket-categories/:id", controllers.GetTicketCategoryByID)
+	api.Post("/ticket-categories", middleware.Protected, middleware.AdminOnly, controllers.CreateTicketCategory)
+	api.Put("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
+	api.Patch("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
+	api.Delete("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteTicketCategory)
 }
