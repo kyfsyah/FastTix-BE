@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fasttix-backend/config"
+	"fasttix-backend/middleware"
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/driver/postgres"
@@ -365,4 +366,91 @@ func TestGetAuthUser_NoJWTClaimsFallback(t *testing.T) {
 	if gotID != 0 || gotRole != "" {
 		t.Errorf("getAuthUser must not fall back to JWT claims; got (%d, %q)", gotID, gotRole)
 	}
+}
+
+func TestGetOrganizerEvents_AuthorizationAndDBGuards(t *testing.T) {
+	savedDB := config.DB
+	config.DB = nil
+	defer func() { config.DB = savedDB }()
+
+	t.Run("Missing Authorization rejected 401 by Protected", func(t *testing.T) {
+		app := fiber.New()
+		app.Get("/api/organizer/events", middleware.Protected, middleware.AdminOrOrganizer, GetOrganizerEvents)
+
+		req := httptest.NewRequest("GET", "/api/organizer/events", nil)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("expected 401, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("Direct handler without auth locals returns 401", func(t *testing.T) {
+		app := fiber.New()
+		app.Get("/api/organizer/events", GetOrganizerEvents)
+
+		req := httptest.NewRequest("GET", "/api/organizer/events", nil)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("expected 401, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("Direct handler with customer role returns 403", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", 10)
+			c.Locals("userRole", "customer")
+			return c.Next()
+		})
+		app.Get("/api/organizer/events", GetOrganizerEvents)
+
+		req := httptest.NewRequest("GET", "/api/organizer/events", nil)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusForbidden {
+			t.Errorf("expected 403, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("AdminOrOrganizer middleware checks and DB nil guard", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			role         string
+			expectedCode int
+		}{
+			{"Customer forbidden 403", "customer", fiber.StatusForbidden},
+			{"Admin passes middleware and hits DB nil guard 500", "admin", fiber.StatusInternalServerError},
+			{"Superadmin passes middleware and hits DB nil guard 500", "superadmin", fiber.StatusInternalServerError},
+			{"Organizer passes middleware and hits DB nil guard 500", "organizer", fiber.StatusInternalServerError},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				app := fiber.New()
+				app.Use(func(c *fiber.Ctx) error {
+					c.Locals("userID", 1)
+					c.Locals("userRole", tc.role)
+					return c.Next()
+				})
+				app.Get("/api/organizer/events", middleware.AdminOrOrganizer, GetOrganizerEvents)
+
+				req := httptest.NewRequest("GET", "/api/organizer/events", nil)
+				resp, err := app.Test(req)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if resp.StatusCode != tc.expectedCode {
+					t.Errorf("[%s] status = %d, expected %d", tc.name, resp.StatusCode, tc.expectedCode)
+				}
+			})
+		}
+	})
 }

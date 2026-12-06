@@ -498,6 +498,87 @@ func GetEvents(c *fiber.Ctx) error {
 	})
 }
 
+// GetOrganizerEvents - GET /api/organizer/events (Admin/Superadmin: semua event, Organizer: hanya event milik organizer aktifnya)
+func GetOrganizerEvents(c *fiber.Ctx) error {
+	userID, userRole := getAuthUser(c)
+	if userID <= 0 || userRole == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Unauthorized: Sesi autentikasi tidak ditemukan",
+		})
+	}
+
+	if !middleware.IsGlobalAdmin(userRole) && userRole != "organizer" {
+		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+			Message: "Forbidden: Anda tidak memiliki izin untuk mengakses daftar event organizer",
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	query := config.DB.WithContext(c.UserContext()).Model(&models.Event{})
+
+	if !middleware.IsGlobalAdmin(userRole) {
+		var organizerIDs []int
+		if err := config.DB.WithContext(c.UserContext()).
+			Model(&models.OrganizerMember{}).
+			Where("user_id = ? AND status = ?", userID, "active").
+			Pluck("organizer_id", &organizerIDs).Error; err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memeriksa data keanggotaan organizer",
+			})
+		}
+
+		if len(organizerIDs) == 0 {
+			return c.JSON(models.EventListResponse{
+				Message: "Data konser berhasil diambil",
+				Total:   0,
+				Data:    []models.Event{},
+			})
+		}
+
+		query = query.Where("organizer_id IN ?", organizerIDs)
+	}
+
+	statusParam := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if statusParam != "" {
+		query = query.Where("status = ?", statusParam)
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menghitung data konser",
+		})
+	}
+
+	var events []models.Event
+	if err := query.Preload("Venue").
+		Preload("Organizer").
+		Preload("Category").
+		Preload("Performers.Singer").
+		Preload("Performers.Band").
+		Order("tanggal_mulai ASC").
+		Find(&events).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data konser",
+		})
+	}
+
+	if events == nil {
+		events = []models.Event{}
+	}
+
+	return c.JSON(models.EventListResponse{
+		Message: "Data konser berhasil diambil",
+		Total:   total,
+		Data:    events,
+	})
+}
+
 // GetEventByID - GET /api/events/:id (Publik dengan perlindungan status draft)
 func GetEventByID(c *fiber.Ctx) error {
 	id, err := strconv.Atoi(c.Params("id"))

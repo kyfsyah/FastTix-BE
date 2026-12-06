@@ -58,6 +58,7 @@ func SetupRoutes(app *fiber.App) {
 	// Event routes
 	api.Get("/events", controllers.GetEvents)
 	api.Get("/events/:id", controllers.GetEventByID)
+	api.Get("/organizer/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetOrganizerEvents)
 	api.Post("/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateEvent)
 	api.Put("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEvent)
 	api.Delete("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEvent)
@@ -76,4 +77,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Patch("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Delete("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteTicketCategory)
+
+	// Event Ticket routes
+	api.Get("/events/:eventId/tickets", controllers.GetEventTickets)
+	api.Get("/event-tickets/:id", controllers.GetEventTicketByID)
+	api.Post("/events/:eventId/tickets", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateEventTicket)
+	api.Put("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
+	api.Patch("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
+	api.Delete("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEventTicket)
 }
