@@ -85,4 +85,20 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
 	api.Patch("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
 	api.Delete("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEventTicket)
+
+	// Venue routes
+	api.Get("/venues", controllers.GetVenues)
+	api.Get("/venues/:id", controllers.GetVenueByID)
+	api.Post("/venues", middleware.Protected, middleware.AdminOnly, controllers.CreateVenue)
+	api.Put("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenue)
+	api.Patch("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenue)
+	api.Delete("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenue)
+
+	// Venue Area routes
+	api.Get("/venues/:venueId/areas", controllers.GetVenueAreas)
+	api.Get("/venue-areas/:id", controllers.GetVenueAreaByID)
+	api.Post("/venues/:venueId/areas", middleware.Protected, middleware.AdminOnly, controllers.CreateVenueArea)
+	api.Put("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueArea)
+	api.Patch("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueArea)
+	api.Delete("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueArea)
 }
