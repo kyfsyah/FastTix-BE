@@ -302,10 +302,24 @@ func UpdateVenueArea(c *fiber.Ctx) error {
 		})
 	}
 
+	if statusCode, errMsg := validateVenueAreaCapacityAgainstEventTickets(c, id, *req.Kapasitas); statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
 	updates := map[string]interface{}{
 		"nama_area": cleanNama,
 		"tipe":      cleanTipe,
 		"kapasitas": *req.Kapasitas,
+	}
+
+	if req.Kapasitas != nil {
+		if statusCode, errMsg := validateVenueAreaCapacityAgainstEventTickets(c, id, *req.Kapasitas); statusCode != 0 {
+			return c.Status(statusCode).JSON(models.ErrorResponse{
+				Message: errMsg,
+			})
+		}
 	}
 
 	if err := config.DB.WithContext(c.UserContext()).Model(&models.VenueArea{}).Where("id = ?", id).Updates(updates).Error; err != nil {
@@ -329,6 +343,21 @@ func UpdateVenueArea(c *fiber.Ctx) error {
 		Message: "Area venue berhasil diperbarui",
 		Data:    &area,
 	})
+}
+
+func validateVenueAreaCapacityAgainstEventTickets(c *fiber.Ctx, areaID int64, newKapasitas int) (int, string) {
+	var maxKuota int64
+	if err := config.DB.WithContext(c.UserContext()).
+		Model(&models.EventTicket{}).
+		Select("COALESCE(MAX(kuota), 0)").
+		Where("venue_area_id = ?", areaID).
+		Scan(&maxKuota).Error; err != nil {
+		return fiber.StatusInternalServerError, "Gagal memeriksa kuota tiket event pada area venue"
+	}
+	if int64(newKapasitas) < maxKuota {
+		return fiber.StatusConflict, "Kapasitas area tidak boleh lebih kecil dari kuota tiket event yang sudah terdaftar"
+	}
+	return 0, ""
 }
 
 // PatchVenueArea - PATCH /api/venue-areas/:id (Protected + AdminOnly)
@@ -422,6 +451,14 @@ func PatchVenueArea(c *fiber.Ctx) error {
 		}
 	}
 
+	if req.Kapasitas != nil {
+		if statusCode, errMsg := validateVenueAreaCapacityAgainstEventTickets(c, id, *req.Kapasitas); statusCode != 0 {
+			return c.Status(statusCode).JSON(models.ErrorResponse{
+				Message: errMsg,
+			})
+		}
+	}
+
 	if err := config.DB.WithContext(c.UserContext()).Model(&models.VenueArea{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 		if isUniqueConstraintError(err) {
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
@@ -469,6 +506,18 @@ func DeleteVenueArea(c *fiber.Ctx) error {
 		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal mencari data area venue",
+		})
+	}
+
+	var eventTicketCount int64
+	if err := config.DB.WithContext(c.UserContext()).Model(&models.EventTicket{}).Where("venue_area_id = ?", id).Count(&eventTicketCount).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memeriksa relasi tiket event pada area venue",
+		})
+	}
+	if eventTicketCount > 0 {
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Area venue tidak dapat dihapus karena masih digunakan oleh tiket event",
 		})
 	}
 

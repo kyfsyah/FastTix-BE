@@ -101,4 +101,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueArea)
 	api.Patch("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueArea)
 	api.Delete("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueArea)
+
+	// Venue Seat routes
+	api.Get("/venue-areas/:areaId/seats", controllers.GetVenueSeats)
+	api.Get("/venue-seats/:id", controllers.GetVenueSeatByID)
+	api.Post("/venue-areas/:areaId/seats", middleware.Protected, middleware.AdminOnly, controllers.CreateVenueSeat)
+	api.Put("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueSeat)
+	api.Patch("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueSeat)
+	api.Delete("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueSeat)
 }

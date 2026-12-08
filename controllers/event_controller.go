@@ -732,6 +732,24 @@ func UpdateEvent(c *fiber.Ctx) error {
 			})
 		}
 
+		venueChanged := existingEvent.VenueID == nil || *existingEvent.VenueID != *req.VenueID
+		if venueChanged {
+			var ticketCount int64
+			if err := config.DB.WithContext(c.UserContext()).
+				Model(&models.EventTicket{}).
+				Where("event_id = ?", existingEvent.ID).
+				Count(&ticketCount).Error; err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+					Message: "Gagal memeriksa tiket event",
+				})
+			}
+			if ticketCount > 0 {
+				return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+					Message: "Venue event tidak dapat diubah karena sudah memiliki tiket event",
+				})
+			}
+		}
+
 		var venue models.Venue
 		if err := config.DB.WithContext(c.UserContext()).First(&venue, *req.VenueID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

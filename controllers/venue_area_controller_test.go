@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"fasttix-backend/config"
 	"fasttix-backend/middleware"
+	"fasttix-backend/models"
 	"github.com/gofiber/fiber/v2"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -277,12 +279,14 @@ func TestVenueAreaControllers_ValidationAndDBGuards(t *testing.T) {
 }
 
 type stubVenueAreaDBState struct {
-	venueExists  bool
-	areaExists   bool
-	dupAreaCount int64
-	seatCount    int64
-	deleteCalled atomic.Int64
-	lastUpdate   string
+	venueExists         bool
+	areaExists          bool
+	dupAreaCount        int64
+	eventTicketCount    int64
+	maxEventTicketKuota int64
+	seatCount           int64
+	deleteCalled        atomic.Int64
+	lastUpdate          string
 }
 
 var stubVenueAreaDriverCounter atomic.Int64
@@ -334,6 +338,15 @@ func (c *stubVenueAreaConn) QueryContext(_ context.Context, query string, _ []dr
 			cols: []string{"id", "nama", "alamat", "kota", "kapasitas_total", "created_at", "updated_at"},
 			rows: [][]driver.Value{{int64(1), "GBK", "Jl. Pintu Satu", "Jakarta", int64(77000), time.Now(), time.Now()}},
 		}, nil
+	}
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		if strings.Contains(qLower, "max(") {
+			return &stubGenericRows{cols: []string{"coalesce"}, rows: [][]driver.Value{{c.state.maxEventTicketKuota}}}, nil
+		}
+		if strings.Contains(qLower, "count(") {
+			return &stubGenericRows{cols: []string{"count"}, rows: [][]driver.Value{{c.state.eventTicketCount}}}, nil
+		}
+		return &stubGenericRows{cols: []string{"id"}}, nil
 	}
 	if strings.Contains(qLower, `from "venue_seats"`) {
 		if strings.Contains(qLower, "count(") {
@@ -520,6 +533,159 @@ func TestVenueAreaControllers_BranchingWithStubDB(t *testing.T) {
 		}
 		if state.deleteCalled.Load() != 0 {
 			t.Errorf("expected 0 DELETE queries when seats exist, got %d", state.deleteCalled.Load())
+		}
+	})
+
+	t.Run("DeleteVenueArea returns 409 and does not delete when used by event_tickets", func(t *testing.T) {
+		state := &stubVenueAreaDBState{
+			areaExists:       true,
+			eventTicketCount: 2,
+			seatCount:        0,
+		}
+		setupStubVenueAreaDB(t, state)
+
+		app := fiber.New()
+		app.Delete("/venue-areas/:id", DeleteVenueArea)
+
+		resp, err := app.Test(httptest.NewRequest("DELETE", "/venue-areas/1", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusConflict {
+			t.Errorf("DeleteVenueArea with event_tickets = %d, expected 409", resp.StatusCode)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		var errResp models.ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &errResp); err != nil {
+			t.Fatalf("failed unmarshaling error response: %v", err)
+		}
+		expectedMsg := "Area venue tidak dapat dihapus karena masih digunakan oleh tiket event"
+		if errResp.Message != expectedMsg {
+			t.Errorf("message = %q, expected %q", errResp.Message, expectedMsg)
+		}
+		if state.deleteCalled.Load() != 0 {
+			t.Errorf("expected 0 DELETE queries when event_tickets exist, got %d", state.deleteCalled.Load())
+		}
+	})
+
+	t.Run("DeleteVenueArea deletes area when no event_tickets and no seats exist", func(t *testing.T) {
+		state := &stubVenueAreaDBState{
+			areaExists:       true,
+			eventTicketCount: 0,
+			seatCount:        0,
+		}
+		setupStubVenueAreaDB(t, state)
+
+		app := fiber.New()
+		app.Delete("/venue-areas/:id", DeleteVenueArea)
+
+		resp, err := app.Test(httptest.NewRequest("DELETE", "/venue-areas/1", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusOK {
+			t.Errorf("DeleteVenueArea clean = %d, expected 200", resp.StatusCode)
+		}
+		if state.deleteCalled.Load() != 1 {
+			t.Errorf("expected 1 DELETE query when clean, got %d", state.deleteCalled.Load())
+		}
+	})
+
+	t.Run("UpdateVenueArea and PatchVenueArea enforce capacity >= MAX(event_tickets.kuota)", func(t *testing.T) {
+		expectedConflictMsg := "Kapasitas area tidak boleh lebih kecil dari kuota tiket event yang sudah terdaftar"
+		cases := []struct {
+			name         string
+			method       string
+			body         string
+			maxKuota     int64
+			expectedCode int
+			expectedMsg  string
+		}{
+			{
+				name:         "PUT kapasitas below max kuota returns 409",
+				method:       "PUT",
+				body:         `{"nama_area":"Festival A","tipe":"standing","kapasitas":150}`,
+				maxKuota:     200,
+				expectedCode: fiber.StatusConflict,
+				expectedMsg:  expectedConflictMsg,
+			},
+			{
+				name:         "PATCH kapasitas below max kuota returns 409",
+				method:       "PATCH",
+				body:         `{"kapasitas":199}`,
+				maxKuota:     200,
+				expectedCode: fiber.StatusConflict,
+				expectedMsg:  expectedConflictMsg,
+			},
+			{
+				name:         "PUT kapasitas equal to max kuota returns 200",
+				method:       "PUT",
+				body:         `{"nama_area":"Festival A","tipe":"standing","kapasitas":200}`,
+				maxKuota:     200,
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "PATCH kapasitas equal to max kuota returns 200",
+				method:       "PATCH",
+				body:         `{"kapasitas":200}`,
+				maxKuota:     200,
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "PATCH kapasitas above max kuota returns 200",
+				method:       "PATCH",
+				body:         `{"kapasitas":300}`,
+				maxKuota:     200,
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "PUT without event tickets allows any positive kapasitas",
+				method:       "PUT",
+				body:         `{"nama_area":"Festival A","tipe":"standing","kapasitas":50}`,
+				maxKuota:     0,
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "PATCH without event tickets allows any positive kapasitas",
+				method:       "PATCH",
+				body:         `{"kapasitas":50}`,
+				maxKuota:     0,
+				expectedCode: fiber.StatusOK,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				state := &stubVenueAreaDBState{
+					areaExists:          true,
+					maxEventTicketKuota: tc.maxKuota,
+				}
+				setupStubVenueAreaDB(t, state)
+
+				app := fiber.New()
+				app.Put("/venue-areas/:id", UpdateVenueArea)
+				app.Patch("/venue-areas/:id", PatchVenueArea)
+
+				req := httptest.NewRequest(tc.method, "/venue-areas/1", strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := app.Test(req)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode != tc.expectedCode {
+					t.Fatalf("status = %d, expected %d, body = %s", resp.StatusCode, tc.expectedCode, string(bodyBytes))
+				}
+				if tc.expectedMsg != "" {
+					var errResp models.ErrorResponse
+					if err := json.Unmarshal(bodyBytes, &errResp); err != nil {
+						t.Fatalf("unmarshal error: %v", err)
+					}
+					if errResp.Message != tc.expectedMsg {
+						t.Errorf("message = %q, expected %q", errResp.Message, tc.expectedMsg)
+					}
+				}
+			})
 		}
 	})
 }
