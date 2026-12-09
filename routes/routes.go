@@ -76,4 +76,13 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Patch("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Delete("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteTicketCategory)
+
+	// User & Role Management routes (Admin / Superadmin)
+	api.Get("/roles", middleware.Protected, middleware.AdminOnly, controllers.GetAllRoles)
+	api.Get("/users", middleware.Protected, middleware.AdminOnly, controllers.GetAllUsers)
+	api.Get("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.GetUserByID)
+	api.Post("/users", middleware.Protected, middleware.AdminOnly, controllers.CreateUser)
+	api.Put("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateUser)
+	api.Patch("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateUser)
+	api.Delete("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteUser)
 }
