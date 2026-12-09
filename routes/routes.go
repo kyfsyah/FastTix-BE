@@ -58,6 +58,7 @@ func SetupRoutes(app *fiber.App) {
 	// Event routes
 	api.Get("/events", controllers.GetEvents)
 	api.Get("/events/:id", controllers.GetEventByID)
+	api.Get("/organizer/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetOrganizerEvents)
 	api.Post("/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateEvent)
 	api.Put("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEvent)
 	api.Delete("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEvent)
@@ -76,6 +77,38 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Patch("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateTicketCategory)
 	api.Delete("/ticket-categories/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteTicketCategory)
+
+	// Event Ticket routes
+	api.Get("/events/:eventId/tickets", controllers.GetEventTickets)
+	api.Get("/event-tickets/:id", controllers.GetEventTicketByID)
+	api.Post("/events/:eventId/tickets", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateEventTicket)
+	api.Put("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
+	api.Patch("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEventTicket)
+	api.Delete("/event-tickets/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEventTicket)
+
+	// Venue routes
+	api.Get("/venues", controllers.GetVenues)
+	api.Get("/venues/:id", controllers.GetVenueByID)
+	api.Post("/venues", middleware.Protected, middleware.AdminOnly, controllers.CreateVenue)
+	api.Put("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenue)
+	api.Patch("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenue)
+	api.Delete("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenue)
+
+	// Venue Area routes
+	api.Get("/venues/:venueId/areas", controllers.GetVenueAreas)
+	api.Get("/venue-areas/:id", controllers.GetVenueAreaByID)
+	api.Post("/venues/:venueId/areas", middleware.Protected, middleware.AdminOnly, controllers.CreateVenueArea)
+	api.Put("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueArea)
+	api.Patch("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueArea)
+	api.Delete("/venue-areas/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueArea)
+
+	// Venue Seat routes
+	api.Get("/venue-areas/:areaId/seats", controllers.GetVenueSeats)
+	api.Get("/venue-seats/:id", controllers.GetVenueSeatByID)
+	api.Post("/venue-areas/:areaId/seats", middleware.Protected, middleware.AdminOnly, controllers.CreateVenueSeat)
+	api.Put("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueSeat)
+	api.Patch("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueSeat)
+	api.Delete("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueSeat)
 
 	// User & Role Management routes (Admin / Superadmin)
 	api.Get("/roles", middleware.Protected, middleware.AdminOnly, controllers.GetAllRoles)
