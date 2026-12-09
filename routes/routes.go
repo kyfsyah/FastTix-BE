@@ -110,11 +110,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Patch("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueSeat)
 	api.Delete("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueSeat)
 
-	// User Management & Role routes
-	api.Get("/users", middleware.Protected, middleware.AdminOnly, controllers.GetUsers)
+	// User & Role Management routes (Admin / Superadmin)
+	api.Get("/roles", middleware.Protected, middleware.AdminOnly, controllers.GetAllRoles)
+	api.Get("/users", middleware.Protected, middleware.AdminOnly, controllers.GetAllUsers)
 	api.Get("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.GetUserByID)
 	api.Post("/users", middleware.Protected, middleware.AdminOnly, controllers.CreateUser)
 	api.Put("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateUser)
+	api.Patch("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateUser)
 	api.Delete("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteUser)
-	api.Get("/roles", middleware.Protected, middleware.AdminOnly, controllers.GetRoles)
 }

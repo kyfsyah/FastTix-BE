@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"errors"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -15,23 +14,17 @@ import (
 	"gorm.io/gorm"
 )
 
-const (
-	defaultUserPage  = 1
-	defaultUserLimit = 20
-	maxUserLimit     = 100
-)
-
 type createUserRequest struct {
 	Nama     string  `json:"nama"`
 	Email    string  `json:"email"`
 	Password string  `json:"password"`
 	NoHP     *string `json:"no_hp"`
-	RoleID   *int    `json:"role_id"`
+	RoleID   int     `json:"role_id"`
 }
 
 type updateUserRequest struct {
-	Nama     string  `json:"nama"`
-	Email    string  `json:"email"`
+	Nama     *string `json:"nama"`
+	Email    *string `json:"email"`
 	Password *string `json:"password"`
 	NoHP     *string `json:"no_hp"`
 	RoleID   *int    `json:"role_id"`
@@ -43,9 +36,9 @@ type userResponse struct {
 }
 
 type userListResponse struct {
-	Message    string         `json:"message"`
-	Data       []models.User  `json:"data"`
-	Pagination paginationMeta `json:"pagination"`
+	Message string        `json:"message"`
+	Total   int64         `json:"total"`
+	Data    []models.User `json:"data"`
 }
 
 type roleListResponse struct {
@@ -54,180 +47,80 @@ type roleListResponse struct {
 	Data    []models.Role `json:"data"`
 }
 
-func parseUserIDParam(c *fiber.Ctx) (int, error) {
-	id, err := strconv.Atoi(c.Params("id"))
-	if err != nil || id <= 0 {
-		return 0, errors.New("ID pengguna tidak valid")
-	}
-	return id, nil
-}
-
-func parseUserPagination(c *fiber.Ctx) (int, int, int, error) {
-	page := defaultUserPage
-	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
-		parsedPage, err := strconv.Atoi(rawPage)
-		if err != nil || parsedPage <= 0 {
-			return 0, 0, 0, errors.New("Parameter page harus berupa bilangan bulat positif")
-		}
-		page = parsedPage
-	}
-
-	limit := defaultUserLimit
-	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
-		parsedLimit, err := strconv.Atoi(rawLimit)
-		if err != nil || parsedLimit <= 0 {
-			return 0, 0, 0, errors.New("Parameter limit harus berupa bilangan bulat positif")
-		}
-		if parsedLimit > maxUserLimit {
-			parsedLimit = maxUserLimit
-		}
-		limit = parsedLimit
-	}
-
-	if page-1 > math.MaxInt/limit {
-		return 0, 0, 0, errors.New("Parameter page terlalu besar")
-	}
-
-	offset := (page - 1) * limit
-	return page, limit, offset, nil
-}
-
-func isSuperAdminRole(role string) bool {
-	return strings.ToLower(strings.TrimSpace(role)) == "superadmin"
-}
-
-func validateUserPassword(password string) error {
-	if strings.TrimSpace(password) == "" {
-		return errors.New("Password wajib diisi")
-	}
-	if utf8.RuneCountInString(password) < 8 {
-		return errors.New("Password minimal 8 karakter")
-	}
-	if len(password) > 72 {
-		return errors.New("Password maksimal 72 byte")
-	}
-	return nil
-}
-
-func fetchUserWithRoleByID(c *fiber.Ctx, id int) (*models.User, error) {
-	var user models.User
-	err := config.DB.WithContext(c.UserContext()).
-		Table("users").
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
-		Joins("JOIN roles ON roles.id = users.role_id").
-		Where("users.id = ?", id).
-		First(&user).Error
-	if err != nil {
-		return nil, err
-	}
-	user.Role = strings.ToLower(strings.TrimSpace(user.Role))
-	user.Password = ""
-	return &user, nil
-}
-
-// GetUsers - GET /api/users (Protected + AdminOnly)
-func GetUsers(c *fiber.Ctx) error {
-	page, limit, offset, err := parseUserPagination(c)
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: err.Error(),
-		})
-	}
-
-	var filterRoleID *int
-	if rawRoleID := strings.TrimSpace(c.Query("role_id")); rawRoleID != "" {
-		parsedRoleID, err := strconv.Atoi(rawRoleID)
-		if err != nil || parsedRoleID <= 0 {
-			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: "Parameter role_id harus berupa bilangan bulat positif",
-			})
-		}
-		filterRoleID = &parsedRoleID
-	}
-
-	search := strings.ToLower(strings.TrimSpace(c.Query("search")))
-
+// GetAllRoles - GET /api/roles (Admin / Superadmin)
+func GetAllRoles(c *fiber.Ctx) error {
 	if config.DB == nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Layanan database tidak tersedia",
 		})
 	}
 
-	baseQuery := config.DB.WithContext(c.UserContext()).
+	var roles []models.Role
+	if err := config.DB.WithContext(c.UserContext()).Order("id ASC").Find(&roles).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data role",
+		})
+	}
+
+	return c.JSON(roleListResponse{
+		Message: "Data role berhasil diambil",
+		Total:   int64(len(roles)),
+		Data:    roles,
+	})
+}
+
+// GetAllUsers - GET /api/users (Admin / Superadmin)
+func GetAllUsers(c *fiber.Ctx) error {
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	roleFilter := strings.ToLower(strings.TrimSpace(c.Query("role")))
+	searchFilter := strings.ToLower(strings.TrimSpace(c.Query("search")))
+
+	query := config.DB.WithContext(c.UserContext()).
 		Table("users").
+		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
 		Joins("JOIN roles ON roles.id = users.role_id")
 
-	if filterRoleID != nil {
-		baseQuery = baseQuery.Where("users.role_id = ?", *filterRoleID)
-	}
-	if search != "" {
-		pattern := "%" + search + "%"
-		baseQuery = baseQuery.Where("(LOWER(users.nama) LIKE ? OR LOWER(users.email) LIKE ?)", pattern, pattern)
+	if roleFilter != "" {
+		query = query.Where("LOWER(roles.nama_role) = ?", roleFilter)
 	}
 
-	var total int64
-	if err := baseQuery.Count(&total).Error; err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal menghitung total data pengguna",
-		})
-	}
-
-	var totalPages int64
-	if total > 0 {
-		totalPages = (total + int64(limit) - 1) / int64(limit)
-	}
-
-	if total == 0 {
-		return c.JSON(userListResponse{
-			Message: "Data pengguna berhasil diambil",
-			Data:    []models.User{},
-			Pagination: paginationMeta{
-				Page:       page,
-				Limit:      limit,
-				Total:      0,
-				TotalPages: 0,
-			},
-		})
+	if searchFilter != "" {
+		likePattern := "%" + searchFilter + "%"
+		query = query.Where(
+			"LOWER(users.nama) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(users.no_hp, '')) LIKE ?",
+			likePattern, likePattern, likePattern,
+		)
 	}
 
 	var users []models.User
-	if err := baseQuery.
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
-		Order("users.id ASC").
-		Limit(limit).
-		Offset(offset).
-		Find(&users).Error; err != nil {
+	if err := query.Order("users.id ASC").Find(&users).Error; err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal mengambil data pengguna",
 		})
 	}
 
-	if users == nil {
-		users = []models.User{}
-	}
 	for i := range users {
 		users[i].Role = strings.ToLower(strings.TrimSpace(users[i].Role))
-		users[i].Password = ""
 	}
 
 	return c.JSON(userListResponse{
 		Message: "Data pengguna berhasil diambil",
+		Total:   int64(len(users)),
 		Data:    users,
-		Pagination: paginationMeta{
-			Page:       page,
-			Limit:      limit,
-			Total:      total,
-			TotalPages: totalPages,
-		},
 	})
 }
 
-// GetUserByID - GET /api/users/:id (Protected + AdminOnly)
+// GetUserByID - GET /api/users/:id (Admin / Superadmin)
 func GetUserByID(c *fiber.Ctx) error {
-	id, err := parseUserIDParam(c)
-	if err != nil {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: err.Error(),
+			Message: "ID pengguna tidak valid",
 		})
 	}
 
@@ -237,7 +130,14 @@ func GetUserByID(c *fiber.Ctx) error {
 		})
 	}
 
-	user, err := fetchUserWithRoleByID(c, id)
+	var user models.User
+	err = config.DB.WithContext(c.UserContext()).
+		Table("users").
+		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Joins("JOIN roles ON roles.id = users.role_id").
+		Where("users.id = ?", id).
+		First(&user).Error
+
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
@@ -249,13 +149,15 @@ func GetUserByID(c *fiber.Ctx) error {
 		})
 	}
 
+	user.Role = strings.ToLower(strings.TrimSpace(user.Role))
+
 	return c.JSON(userResponse{
 		Message: "Detail pengguna berhasil diambil",
-		Data:    user,
+		Data:    &user,
 	})
 }
 
-// CreateUser - POST /api/users (Protected + AdminOnly)
+// CreateUser - POST /api/users (Admin / Superadmin)
 func CreateUser(c *fiber.Ctx) error {
 	req := new(createUserRequest)
 	if err := c.BodyParser(req); err != nil {
@@ -283,6 +185,22 @@ func CreateUser(c *fiber.Ctx) error {
 		})
 	}
 
+	if strings.TrimSpace(req.Password) == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Password wajib diisi",
+		})
+	}
+	if utf8.RuneCountInString(req.Password) < 8 {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Password minimal 8 karakter",
+		})
+	}
+	if len(req.Password) > 72 {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Password maksimal 72 byte",
+		})
+	}
+
 	var noHP *string
 	if req.NoHP != nil && strings.TrimSpace(*req.NoHP) != "" {
 		cleanedPhone := strings.TrimSpace(*req.NoHP)
@@ -294,13 +212,7 @@ func CreateUser(c *fiber.Ctx) error {
 		noHP = &cleanedPhone
 	}
 
-	if err := validateUserPassword(req.Password); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: err.Error(),
-		})
-	}
-
-	if req.RoleID == nil || *req.RoleID <= 0 {
+	if req.RoleID <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Message: "role_id wajib diisi dan harus lebih dari 0",
 		})
@@ -312,11 +224,12 @@ func CreateUser(c *fiber.Ctx) error {
 		})
 	}
 
+	// Validasi target role
 	var targetRole models.Role
-	if err := config.DB.WithContext(c.UserContext()).First(&targetRole, *req.RoleID).Error; err != nil {
+	if err := config.DB.WithContext(c.UserContext()).First(&targetRole, req.RoleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: "Role tidak ditemukan",
+				Message: "Role yang dipilih tidak ditemukan",
 			})
 		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -324,22 +237,24 @@ func CreateUser(c *fiber.Ctx) error {
 		})
 	}
 
-	_, actorRole := getAuthUser(c)
-	if isSuperAdminRole(targetRole.NamaRole) && !isSuperAdminRole(actorRole) {
+	targetRoleLower := strings.ToLower(strings.TrimSpace(targetRole.NamaRole))
+	_, callerRole := getAuthUser(c)
+	if targetRoleLower == "superadmin" && callerRole != "superadmin" {
 		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
-			Message: "Forbidden: Hanya superadmin yang boleh membuat akun superadmin",
+			Message: "Forbidden: Hanya superadmin yang dapat membuat akun superadmin",
 		})
 	}
 
-	var dupCount int64
+	// Cek duplikasi email
+	var existingCount int64
 	if err := config.DB.WithContext(c.UserContext()).Model(&models.User{}).
 		Where("LOWER(email) = ?", cleanEmail).
-		Count(&dupCount).Error; err != nil {
+		Count(&existingCount).Error; err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal memeriksa duplikasi email",
 		})
 	}
-	if dupCount > 0 {
+	if existingCount > 0 {
 		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 			Message: "Email sudah digunakan",
 		})
@@ -366,18 +281,12 @@ func CreateUser(c *fiber.Ctx) error {
 				Message: "Email sudah digunakan",
 			})
 		}
-		if isForeignKeyConstraintError(err) {
-			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: "Role tidak valid",
-			})
-		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal menambahkan pengguna",
 		})
 	}
 
-	newUser.Password = ""
-	newUser.Role = strings.ToLower(strings.TrimSpace(targetRole.NamaRole))
+	newUser.Role = targetRoleLower
 
 	return c.Status(fiber.StatusCreated).JSON(userResponse{
 		Message: "Pengguna berhasil ditambahkan",
@@ -385,12 +294,12 @@ func CreateUser(c *fiber.Ctx) error {
 	})
 }
 
-// UpdateUser - PUT /api/users/:id (Protected + AdminOnly)
+// UpdateUser - PUT/PATCH /api/users/:id (Admin / Superadmin)
 func UpdateUser(c *fiber.Ctx) error {
-	id, err := parseUserIDParam(c)
-	if err != nil {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: err.Error(),
+			Message: "ID pengguna tidak valid",
 		})
 	}
 
@@ -401,58 +310,57 @@ func UpdateUser(c *fiber.Ctx) error {
 		})
 	}
 
-	cleanName := strings.TrimSpace(req.Nama)
-	if cleanName == "" {
+	if req.Nama == nil && req.Email == nil && req.Password == nil && req.NoHP == nil && req.RoleID == nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Minimal satu field harus dikirim untuk diperbarui",
+		})
+	}
+
+	if req.Nama != nil && strings.TrimSpace(*req.Nama) == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Message: "Nama wajib diisi",
 		})
 	}
 
-	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
-	if cleanEmail == "" {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Email wajib diisi",
-		})
-	}
-	if !isValidEmail(cleanEmail) {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Format email tidak valid",
-		})
+	if req.Email != nil {
+		cleanEmail := strings.ToLower(strings.TrimSpace(*req.Email))
+		if cleanEmail == "" || !isValidEmail(cleanEmail) {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Format email tidak valid",
+			})
+		}
 	}
 
-	var noHP *string
+	if req.Password != nil {
+		if strings.TrimSpace(*req.Password) == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Password tidak boleh kosong",
+			})
+		}
+		if utf8.RuneCountInString(*req.Password) < 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Password minimal 8 karakter",
+			})
+		}
+		if len(*req.Password) > 72 {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Password maksimal 72 byte",
+			})
+		}
+	}
+
 	if req.NoHP != nil && strings.TrimSpace(*req.NoHP) != "" {
-		cleanedPhone := strings.TrimSpace(*req.NoHP)
-		if !isValidPhone(cleanedPhone) {
+		if !isValidPhone(strings.TrimSpace(*req.NoHP)) {
 			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 				Message: "Format nomor HP tidak valid (minimal 10-15 digit angka)",
 			})
 		}
-		noHP = &cleanedPhone
 	}
 
-	if req.RoleID == nil || *req.RoleID <= 0 {
+	if req.RoleID != nil && *req.RoleID <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "role_id wajib diisi dan harus lebih dari 0",
+			Message: "role_id tidak valid",
 		})
-	}
-
-	passwordChanged := false
-	var hashedPassword string
-	if req.Password != nil && *req.Password != "" {
-		if err := validateUserPassword(*req.Password); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: err.Error(),
-			})
-		}
-		hashedBytes, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-				Message: "Gagal memproses keamanan password",
-			})
-		}
-		hashedPassword = string(hashedBytes)
-		passwordChanged = true
 	}
 
 	if config.DB == nil {
@@ -461,7 +369,14 @@ func UpdateUser(c *fiber.Ctx) error {
 		})
 	}
 
-	existingUser, err := fetchUserWithRoleByID(c, id)
+	var existingUser models.User
+	err = config.DB.WithContext(c.UserContext()).
+		Table("users").
+		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Joins("JOIN roles ON roles.id = users.role_id").
+		Where("users.id = ?", id).
+		First(&existingUser).Error
+
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
@@ -473,69 +388,106 @@ func UpdateUser(c *fiber.Ctx) error {
 		})
 	}
 
-	actorID, actorRole := getAuthUser(c)
-	if isSuperAdminRole(existingUser.Role) && !isSuperAdminRole(actorRole) {
+	existingUser.Role = strings.ToLower(strings.TrimSpace(existingUser.Role))
+	callerID, callerRole := getAuthUser(c)
+
+	if existingUser.Role == "superadmin" && callerRole != "superadmin" {
 		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
-			Message: "Forbidden: Hanya superadmin yang boleh mengelola akun superadmin",
+			Message: "Forbidden: Hanya superadmin yang dapat memperbarui akun superadmin",
 		})
 	}
 
-	var targetRole models.Role
-	if err := config.DB.WithContext(c.UserContext()).First(&targetRole, *req.RoleID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: "Role tidak ditemukan",
+	updates := make(map[string]interface{})
+	shouldRevokeTokens := false
+
+	if req.Nama != nil {
+		cleanName := strings.TrimSpace(*req.Nama)
+		updates["nama"] = cleanName
+		existingUser.Nama = cleanName
+	}
+
+	if req.Email != nil {
+		cleanEmail := strings.ToLower(strings.TrimSpace(*req.Email))
+		var count int64
+		if err := config.DB.WithContext(c.UserContext()).Model(&models.User{}).
+			Where("LOWER(email) = ? AND id <> ?", cleanEmail, id).
+			Count(&count).Error; err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memeriksa duplikasi email",
 			})
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal memverifikasi role pengguna",
-		})
+		if count > 0 {
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Email sudah digunakan",
+			})
+		}
+		updates["email"] = cleanEmail
+		existingUser.Email = cleanEmail
 	}
 
-	if isSuperAdminRole(targetRole.NamaRole) && !isSuperAdminRole(actorRole) {
-		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
-			Message: "Forbidden: Hanya superadmin yang boleh menetapkan role superadmin",
-		})
+	if req.NoHP != nil {
+		trimmedPhone := strings.TrimSpace(*req.NoHP)
+		if trimmedPhone == "" {
+			updates["no_hp"] = nil
+			existingUser.NoHP = nil
+		} else {
+			updates["no_hp"] = trimmedPhone
+			existingUser.NoHP = &trimmedPhone
+		}
 	}
 
-	roleChanged := targetRole.ID != existingUser.RoleID
-	if actorID > 0 && actorID == existingUser.ID && roleChanged {
-		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
-			Message: "Forbidden: Anda tidak diperbolehkan mengubah role akun Anda sendiri",
-		})
+	if req.RoleID != nil && *req.RoleID != existingUser.RoleID {
+		if callerID > 0 && callerID == id {
+			return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+				Message: "Forbidden: Anda tidak dapat mengubah role akun Anda sendiri",
+			})
+		}
+
+		var targetRole models.Role
+		if err := config.DB.WithContext(c.UserContext()).First(&targetRole, *req.RoleID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+					Message: "Role yang dipilih tidak ditemukan",
+				})
+			}
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memverifikasi role pengguna",
+			})
+		}
+
+		targetRoleLower := strings.ToLower(strings.TrimSpace(targetRole.NamaRole))
+		if targetRoleLower == "superadmin" && callerRole != "superadmin" {
+			return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+				Message: "Forbidden: Hanya superadmin yang dapat menetapkan role superadmin",
+			})
+		}
+
+		updates["role_id"] = targetRole.ID
+		existingUser.RoleID = targetRole.ID
+		existingUser.Role = targetRoleLower
+		shouldRevokeTokens = true
 	}
 
-	var dupCount int64
-	if err := config.DB.WithContext(c.UserContext()).Model(&models.User{}).
-		Where("LOWER(email) = ? AND id <> ?", cleanEmail, id).
-		Count(&dupCount).Error; err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal memeriksa duplikasi email",
-		})
-	}
-	if dupCount > 0 {
-		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-			Message: "Email sudah digunakan",
-		})
+	if req.Password != nil {
+		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memproses keamanan password",
+			})
+		}
+		updates["password"] = string(hashedPassword)
+		shouldRevokeTokens = true
 	}
 
 	now := time.Now()
-	updates := map[string]interface{}{
-		"nama":       cleanName,
-		"email":      cleanEmail,
-		"no_hp":      noHP,
-		"role_id":    targetRole.ID,
-		"updated_at": now,
-	}
-	if passwordChanged {
-		updates["password"] = hashedPassword
-	}
+	updates["updated_at"] = now
+	existingUser.UpdatedAt = now
 
 	err = config.DB.WithContext(c.UserContext()).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.User{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}
-		if passwordChanged || roleChanged {
+		if shouldRevokeTokens {
 			if err := tx.Model(&models.RefreshToken{}).
 				Where("user_id = ? AND revoked_at IS NULL", id).
 				Update("revoked_at", now).Error; err != nil {
@@ -544,48 +496,37 @@ func UpdateUser(c *fiber.Ctx) error {
 		}
 		return nil
 	})
+
 	if err != nil {
 		if isUniqueConstraintError(err) {
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 				Message: "Email sudah digunakan",
 			})
 		}
-		if isForeignKeyConstraintError(err) {
-			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-				Message: "Role tidak valid",
-			})
-		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal memperbarui pengguna",
-		})
-	}
-
-	updatedUser, err := fetchUserWithRoleByID(c, id)
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Pengguna diperbarui tetapi gagal memuat detail terbaru",
+			Message: "Gagal memperbarui data pengguna",
 		})
 	}
 
 	return c.JSON(userResponse{
 		Message: "Pengguna berhasil diperbarui",
-		Data:    updatedUser,
+		Data:    &existingUser,
 	})
 }
 
-// DeleteUser - DELETE /api/users/:id (Protected + AdminOnly)
+// DeleteUser - DELETE /api/users/:id (Admin / Superadmin)
 func DeleteUser(c *fiber.Ctx) error {
-	id, err := parseUserIDParam(c)
-	if err != nil {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: err.Error(),
+			Message: "ID pengguna tidak valid",
 		})
 	}
 
-	actorID, actorRole := getAuthUser(c)
-	if actorID > 0 && actorID == id {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Anda tidak dapat menghapus akun Anda sendiri",
+	callerID, callerRole := getAuthUser(c)
+	if callerID > 0 && callerID == id {
+		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+			Message: "Forbidden: Anda tidak dapat menghapus akun Anda sendiri",
 		})
 	}
 
@@ -595,7 +536,14 @@ func DeleteUser(c *fiber.Ctx) error {
 		})
 	}
 
-	existingUser, err := fetchUserWithRoleByID(c, id)
+	var existingUser models.User
+	err = config.DB.WithContext(c.UserContext()).
+		Table("users").
+		Select("users.id, users.role_id, roles.nama_role as role").
+		Joins("JOIN roles ON roles.id = users.role_id").
+		Where("users.id = ?", id).
+		First(&existingUser).Error
+
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
@@ -607,23 +555,10 @@ func DeleteUser(c *fiber.Ctx) error {
 		})
 	}
 
-	if isSuperAdminRole(existingUser.Role) && !isSuperAdminRole(actorRole) {
+	existingUser.Role = strings.ToLower(strings.TrimSpace(existingUser.Role))
+	if existingUser.Role == "superadmin" && callerRole != "superadmin" {
 		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
-			Message: "Forbidden: Hanya superadmin yang boleh menghapus akun superadmin",
-		})
-	}
-
-	var memberCount int64
-	if err := config.DB.WithContext(c.UserContext()).Model(&models.OrganizerMember{}).
-		Where("user_id = ?", id).
-		Count(&memberCount).Error; err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal memeriksa relasi keanggotaan organizer",
-		})
-	}
-	if memberCount > 0 {
-		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-			Message: "Pengguna tidak dapat dihapus karena masih terdaftar sebagai anggota organizer",
+			Message: "Forbidden: Hanya superadmin yang dapat menghapus akun superadmin",
 		})
 	}
 
@@ -631,15 +566,13 @@ func DeleteUser(c *fiber.Ctx) error {
 		if err := tx.Where("user_id = ?", id).Delete(&models.RefreshToken{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("id = ?", id).Delete(&models.User{}).Error; err != nil {
-			return err
-		}
-		return nil
+		return tx.Delete(&models.User{}, id).Error
 	})
+
 	if err != nil {
 		if isForeignKeyConstraintError(err) {
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Pengguna tidak dapat dihapus karena masih memiliki relasi data penting",
+				Message: "Pengguna tidak dapat dihapus karena masih memiliki data terkait",
 			})
 		}
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -649,31 +582,5 @@ func DeleteUser(c *fiber.Ctx) error {
 
 	return c.JSON(models.SuccessResponse{
 		Message: "Pengguna berhasil dihapus",
-	})
-}
-
-// GetRoles - GET /api/roles (Protected + AdminOnly)
-func GetRoles(c *fiber.Ctx) error {
-	if config.DB == nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Layanan database tidak tersedia",
-		})
-	}
-
-	var roles []models.Role
-	if err := config.DB.WithContext(c.UserContext()).Order("id ASC").Find(&roles).Error; err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal mengambil data role",
-		})
-	}
-
-	if roles == nil {
-		roles = []models.Role{}
-	}
-
-	return c.JSON(roleListResponse{
-		Message: "Data role berhasil diambil",
-		Total:   int64(len(roles)),
-		Data:    roles,
 	})
 }
