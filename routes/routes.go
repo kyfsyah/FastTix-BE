@@ -109,4 +109,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueSeat)
 	api.Patch("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueSeat)
 	api.Delete("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueSeat)
+
+	// User Management & Role routes
+	api.Get("/users", middleware.Protected, middleware.AdminOnly, controllers.GetUsers)
+	api.Get("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.GetUserByID)
+	api.Post("/users", middleware.Protected, middleware.AdminOnly, controllers.CreateUser)
+	api.Put("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateUser)
+	api.Delete("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteUser)
+	api.Get("/roles", middleware.Protected, middleware.AdminOnly, controllers.GetRoles)
 }
