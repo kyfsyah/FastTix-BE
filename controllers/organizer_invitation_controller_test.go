@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -586,6 +587,431 @@ func TestValidateOrganizerRegistrationInvitation(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+}
+
+type stubAcceptInviteState struct {
+	mu                sync.Mutex
+	inviteExists      bool
+	inviteEmail       string
+	inviteStatus      string
+	inviteExpiresAt   time.Time
+	existingUserCount int64
+	existingSlugCount int64
+	roleExists        bool
+
+	insertUserErr   error
+	insertOrgErr    error
+	insertMemberErr error
+	updateInviteErr error
+
+	createdUserEmail    string
+	createdUserPassword string
+	createdOrgEmail     string
+	createdOrgStatus    string
+	createdMemberRole   string
+	createdMemberStatus string
+	commitCount         int
+	rollbackCount       int
+}
+
+var stubAcceptInviteDriverCounter atomic.Int64
+
+type stubAcceptInviteDriver struct {
+	state *stubAcceptInviteState
+}
+
+func (d *stubAcceptInviteDriver) Open(_ string) (driver.Conn, error) {
+	return &stubAcceptInviteConn{state: d.state}, nil
+}
+
+type stubAcceptInviteTx struct {
+	state *stubAcceptInviteState
+}
+
+func (t *stubAcceptInviteTx) Commit() error {
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	t.state.commitCount++
+	return nil
+}
+
+func (t *stubAcceptInviteTx) Rollback() error {
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	t.state.rollbackCount++
+	return nil
+}
+
+type stubAcceptInviteConn struct {
+	state *stubAcceptInviteState
+}
+
+func (c *stubAcceptInviteConn) Prepare(_ string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubAcceptInviteConn) Close() error { return nil }
+func (c *stubAcceptInviteConn) Begin() (driver.Tx, error) {
+	return &stubAcceptInviteTx{state: c.state}, nil
+}
+
+func (c *stubAcceptInviteConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	qLower := strings.ToLower(query)
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+
+	if strings.Contains(qLower, `update "organizer_registration_invitations"`) {
+		if c.state.updateInviteErr != nil {
+			return nil, c.state.updateInviteErr
+		}
+		if c.state.inviteStatus != "pending" {
+			return driver.RowsAffected(0), nil
+		}
+		c.state.inviteStatus = "accepted"
+		return driver.RowsAffected(1), nil
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *stubAcceptInviteConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &stubGenericRows{cols: []string{"version"}, rows: [][]driver.Value{{"PostgreSQL 15.0"}}}, nil
+	}
+
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+
+	if strings.Contains(qLower, `insert into "users"`) {
+		if c.state.insertUserErr != nil {
+			return nil, c.state.insertUserErr
+		}
+		if len(args) >= 3 {
+			if email, ok := args[1].Value.(string); ok {
+				c.state.createdUserEmail = email
+			}
+			if pw, ok := args[2].Value.(string); ok {
+				c.state.createdUserPassword = pw
+			}
+		}
+		return &stubGenericRows{cols: []string{"id"}, rows: [][]driver.Value{{int64(10)}}}, nil
+	}
+	if strings.Contains(qLower, `insert into "organizers"`) {
+		if c.state.insertOrgErr != nil {
+			return nil, c.state.insertOrgErr
+		}
+		for _, a := range args {
+			if s, ok := a.Value.(string); ok {
+				if strings.Contains(s, "@") {
+					c.state.createdOrgEmail = s
+				}
+				if s == "active" {
+					c.state.createdOrgStatus = s
+				}
+			}
+		}
+		return &stubGenericRows{cols: []string{"id"}, rows: [][]driver.Value{{int64(5)}}}, nil
+	}
+	if strings.Contains(qLower, `insert into "organizer_members"`) {
+		if c.state.insertMemberErr != nil {
+			return nil, c.state.insertMemberErr
+		}
+		if len(args) >= 4 {
+			if r, ok := args[2].Value.(string); ok {
+				c.state.createdMemberRole = r
+			}
+			if st, ok := args[3].Value.(string); ok {
+				c.state.createdMemberStatus = st
+			}
+		}
+		return &stubGenericRows{cols: []string{"id"}, rows: [][]driver.Value{{int64(8)}}}, nil
+	}
+	if strings.Contains(qLower, `from "organizer_registration_invitations"`) {
+		if !c.state.inviteExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		email := c.state.inviteEmail
+		if email == "" {
+			email = "invited@example.com"
+		}
+		status := c.state.inviteStatus
+		if status == "" {
+			status = "pending"
+		}
+		expiresAt := c.state.inviteExpiresAt
+		if expiresAt.IsZero() {
+			expiresAt = time.Now().Add(24 * time.Hour)
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "email", "invited_by", "token_hash", "status", "expires_at", "created_at", "updated_at"},
+			rows: [][]driver.Value{{int64(7), email, int64(1), "hashed", status, expiresAt, time.Now(), time.Now()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "users"`) && strings.Contains(qLower, "count(") {
+		return &stubGenericRows{cols: []string{"count"}, rows: [][]driver.Value{{c.state.existingUserCount}}}, nil
+	}
+	if strings.Contains(qLower, `from "organizers"`) && strings.Contains(qLower, "count(") {
+		return &stubGenericRows{cols: []string{"count"}, rows: [][]driver.Value{{c.state.existingSlugCount}}}, nil
+	}
+	if strings.Contains(qLower, `from "roles"`) {
+		if !c.state.roleExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "nama_role", "created_at", "updated_at"},
+			rows: [][]driver.Value{{int64(3), "organizer", time.Now(), time.Now()}},
+		}, nil
+	}
+	return &stubGenericRows{cols: []string{"id"}}, nil
+}
+
+func setupStubAcceptInviteDB(t *testing.T, state *stubAcceptInviteState) {
+	t.Helper()
+	driverName := fmt.Sprintf("stub_accept_invite_pg_%d", stubAcceptInviteDriverCounter.Add(1))
+	sql.Register(driverName, &stubAcceptInviteDriver{state: state})
+	sqlDB, err := sql.Open(driverName, "dsn")
+	if err != nil {
+		t.Fatalf("failed opening stub sql DB: %v", err)
+	}
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("failed opening stub gorm DB: %v", err)
+	}
+	config.DB = gormDB
+	t.Cleanup(func() { _ = sqlDB.Close() })
+}
+
+func TestAcceptOrganizerRegistrationInvitation(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	validToken := strings.Repeat("b2", 32) // 64 hex chars
+
+	t.Run("input validation returns 400", func(t *testing.T) {
+		config.DB = nil
+		app := fiber.New()
+		app.Post("/api/organizer-registration-invitations/accept", AcceptOrganizerRegistrationInvitation)
+
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"empty token", `{"token":"","nama_organizer":"FastTix Org","slug":"fasttix-org","password":"Organizer123!"}`},
+			{"invalid token format", `{"token":"bad-token","nama_organizer":"FastTix Org","slug":"fasttix-org","password":"Organizer123!"}`},
+			{"empty nama_organizer", fmt.Sprintf(`{"token":"%s","nama_organizer":"  ","slug":"fasttix-org","password":"Organizer123!"}`, validToken)},
+			{"empty slug", fmt.Sprintf(`{"token":"%s","nama_organizer":"FastTix Org","slug":"","password":"Organizer123!"}`, validToken)},
+			{"empty password", fmt.Sprintf(`{"token":"%s","nama_organizer":"FastTix Org","slug":"fasttix-org","password":""}`, validToken)},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest("POST", "/api/organizer-registration-invitations/accept", strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				resp, _ := app.Test(req)
+				if resp.StatusCode != fiber.StatusBadRequest {
+					t.Errorf("[%s] status = %d, expected 400", tc.name, resp.StatusCode)
+				}
+			})
+		}
+	})
+
+	t.Run("invitation states, duplicates, and rollbacks", func(t *testing.T) {
+		validBody := fmt.Sprintf(`{"token":"%s","nama_organizer":"FastTix Organizer","slug":"fasttix-organizer","password":"Organizer123!","no_hp":"081234567890","alamat":"Jakarta","deskripsi":"Organizer konser","email":"spoofed@evil.com"}`, validToken)
+
+		cases := []struct {
+			name             string
+			state            *stubAcceptInviteState
+			expectedCode     int
+			expectedRollback int
+			expectedCommit   int
+		}{
+			{
+				name:             "token not found returns 404",
+				state:            &stubAcceptInviteState{inviteExists: false},
+				expectedCode:     fiber.StatusNotFound,
+				expectedRollback: 1,
+			},
+			{
+				name:             "expired invitation returns 410",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(-5 * time.Minute)},
+				expectedCode:     fiber.StatusGone,
+				expectedRollback: 1,
+			},
+			{
+				name:             "accepted invitation returns 409",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "accepted", inviteExpiresAt: time.Now().Add(2 * time.Hour)},
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "revoked invitation returns 410",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "revoked", inviteExpiresAt: time.Now().Add(2 * time.Hour)},
+				expectedCode:     fiber.StatusGone,
+				expectedRollback: 1,
+			},
+			{
+				name:             "email already registered returns 409",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), existingUserCount: 1},
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "duplicate slug returns 409",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), existingSlugCount: 1},
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "rollback if user creation fails",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), roleExists: true, insertUserErr: errors.New("db user error")},
+				expectedCode:     fiber.StatusInternalServerError,
+				expectedRollback: 1,
+			},
+			{
+				name:             "rollback if organizer creation fails",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), roleExists: true, insertOrgErr: errors.New("db org error")},
+				expectedCode:     fiber.StatusInternalServerError,
+				expectedRollback: 1,
+			},
+			{
+				name:             "rollback if membership creation fails",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), roleExists: true, insertMemberErr: errors.New("db member error")},
+				expectedCode:     fiber.StatusInternalServerError,
+				expectedRollback: 1,
+			},
+			{
+				name:             "rollback if invitation update fails",
+				state:            &stubAcceptInviteState{inviteExists: true, inviteStatus: "pending", inviteExpiresAt: time.Now().Add(2 * time.Hour), roleExists: true, updateInviteErr: errors.New("db invite update error")},
+				expectedCode:     fiber.StatusInternalServerError,
+				expectedRollback: 1,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				setupStubAcceptInviteDB(t, tc.state)
+				app := fiber.New()
+				app.Post("/api/organizer-registration-invitations/accept", AcceptOrganizerRegistrationInvitation)
+
+				req := httptest.NewRequest("POST", "/api/organizer-registration-invitations/accept", strings.NewReader(validBody))
+				req.Header.Set("Content-Type", "application/json")
+				resp, _ := app.Test(req)
+				if resp.StatusCode != tc.expectedCode {
+					t.Errorf("status = %d, expected %d", resp.StatusCode, tc.expectedCode)
+				}
+				if tc.state.rollbackCount != tc.expectedRollback {
+					t.Errorf("rollbackCount = %d, expected %d", tc.state.rollbackCount, tc.expectedRollback)
+				}
+				if tc.state.commitCount != tc.expectedCommit {
+					t.Errorf("commitCount = %d, expected %d", tc.state.commitCount, tc.expectedCommit)
+				}
+			})
+		}
+	})
+
+	t.Run("success creates user, active organizer, owner membership, marks invitation accepted, and hides sensitive data", func(t *testing.T) {
+		state := &stubAcceptInviteState{
+			inviteExists:    true,
+			inviteEmail:     "official@organizer.com",
+			inviteStatus:    "pending",
+			inviteExpiresAt: time.Now().Add(24 * time.Hour),
+			roleExists:      true,
+		}
+		setupStubAcceptInviteDB(t, state)
+
+		app := fiber.New()
+		app.Post("/api/organizer-registration-invitations/accept", AcceptOrganizerRegistrationInvitation)
+
+		body := fmt.Sprintf(`{"token":"%s","nama_organizer":"FastTix Organizer","slug":"fasttix-organizer","password":"Organizer123!","no_hp":"081234567890","alamat":"Jakarta","deskripsi":"Organizer konser","email":"spoofed@evil.com"}`, validToken)
+		req := httptest.NewRequest("POST", "/api/organizer-registration-invitations/accept", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusCreated {
+			t.Fatalf("status = %d, expected 201, body = %s", resp.StatusCode, string(b))
+		}
+
+		bodyStr := string(b)
+		if strings.Contains(bodyStr, "Organizer123!") || strings.Contains(bodyStr, validToken) || strings.Contains(bodyStr, "token_hash") || strings.Contains(bodyStr, "$2a$") || strings.Contains(bodyStr, "spoofed@evil.com") {
+			t.Errorf("response leaked sensitive or spoofed data: %s", bodyStr)
+		}
+
+		if state.createdUserEmail != "official@organizer.com" || state.createdOrgEmail != "official@organizer.com" {
+			t.Errorf("must use invitation email, got user=%q org=%q", state.createdUserEmail, state.createdOrgEmail)
+		}
+		if state.createdUserPassword == "" || state.createdUserPassword == "Organizer123!" {
+			t.Errorf("password must be bcrypt hashed")
+		}
+		if state.createdOrgStatus != "active" || state.createdMemberRole != "owner" || state.createdMemberStatus != "active" {
+			t.Errorf("unexpected created org/member state: orgStatus=%q memberRole=%q memberStatus=%q", state.createdOrgStatus, state.createdMemberRole, state.createdMemberStatus)
+		}
+		if state.inviteStatus != "accepted" || state.commitCount != 1 {
+			t.Errorf("expected invitation accepted and committed once, got status=%q commits=%d", state.inviteStatus, state.commitCount)
+		}
+
+		var parsed acceptOrganizerInvitationResponse
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if parsed.Data.User.ID != 10 || parsed.Data.User.Role != "organizer" || parsed.Data.Organizer.ID != 5 || parsed.Data.Membership.Role != "owner" {
+			t.Errorf("unexpected response payload: %+v", parsed)
+		}
+	})
+
+	t.Run("two concurrent requests cannot reuse the same invitation token", func(t *testing.T) {
+		state := &stubAcceptInviteState{
+			inviteExists:    true,
+			inviteEmail:     "concurrent@organizer.com",
+			inviteStatus:    "pending",
+			inviteExpiresAt: time.Now().Add(24 * time.Hour),
+			roleExists:      true,
+		}
+		setupStubAcceptInviteDB(t, state)
+
+		app := fiber.New()
+		app.Post("/api/organizer-registration-invitations/accept", AcceptOrganizerRegistrationInvitation)
+
+		body := fmt.Sprintf(`{"token":"%s","nama_organizer":"FastTix Organizer","slug":"fasttix-organizer","password":"Organizer123!"}`, validToken)
+
+		var wg sync.WaitGroup
+		codes := make(chan int, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				req := httptest.NewRequest("POST", "/api/organizer-registration-invitations/accept", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := app.Test(req, -1)
+				if err != nil {
+					codes <- 500
+					return
+				}
+				codes <- resp.StatusCode
+			}()
+		}
+		wg.Wait()
+		close(codes)
+
+		var createdCount, conflictCount int
+		for code := range codes {
+			switch code {
+			case fiber.StatusCreated:
+				createdCount++
+			case fiber.StatusConflict:
+				conflictCount++
+			default:
+				t.Errorf("unexpected concurrent status code: %d", code)
+			}
+		}
+		if createdCount != 1 || conflictCount != 1 {
+			t.Errorf("expected 1x 201 and 1x 409, got 201=%d 409=%d", createdCount, conflictCount)
 		}
 	})
 }

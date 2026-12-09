@@ -121,5 +121,6 @@ func SetupRoutes(app *fiber.App) {
 
 	// Organizer Registration Invitation routes (Admin / Superadmin)
 	api.Get("/organizer-registration-invitations/validate", controllers.ValidateOrganizerRegistrationInvitation)
+	api.Post("/organizer-registration-invitations/accept", controllers.AcceptOrganizerRegistrationInvitation)
 	api.Post("/organizer-registration-invitations", middleware.Protected, middleware.AdminOnly, controllers.CreateOrganizerRegistrationInvitation)
 }
