@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"fasttix-backend/config"
 	"fasttix-backend/models"
 	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
 )
 
 const organizerRegistrationInvitationSubject = "Undangan Pendaftaran Organizer FastTix"
@@ -29,6 +31,30 @@ type createOrganizerRegistrationInvitationRequest struct {
 type organizerRegistrationInvitationResponse struct {
 	Message string                                  `json:"message"`
 	Data    *models.OrganizerRegistrationInvitation `json:"data,omitempty"`
+}
+
+type validateOrganizerInvitationData struct {
+	Email     string    `json:"email"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Status    string    `json:"status"`
+}
+
+type validateOrganizerInvitationResponse struct {
+	Message string                           `json:"message"`
+	Data    *validateOrganizerInvitationData `json:"data,omitempty"`
+}
+
+func isValidInvitationTokenFormat(token string) bool {
+	if len(token) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(token)
+	return err == nil
+}
+
+func hashInvitationToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
 }
 
 func generateSecureInvitationToken() (string, string, error) {
@@ -185,5 +211,77 @@ func CreateOrganizerRegistrationInvitation(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(organizerRegistrationInvitationResponse{
 		Message: "Undangan pendaftaran organizer berhasil dikirim",
 		Data:    &invitation,
+	})
+}
+
+// ValidateOrganizerRegistrationInvitation - GET /api/organizer-registration-invitations/validate?token=<token> (Public)
+func ValidateOrganizerRegistrationInvitation(c *fiber.Ctx) error {
+	rawToken := strings.TrimSpace(c.Query("token"))
+	if rawToken == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Token undangan wajib diisi",
+		})
+	}
+	if !isValidInvitationTokenFormat(rawToken) {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format token undangan tidak valid",
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	tokenHash := hashInvitationToken(rawToken)
+
+	var invitation models.OrganizerRegistrationInvitation
+	if err := config.DB.WithContext(c.UserContext()).
+		Where("token_hash = ?", tokenHash).
+		First(&invitation).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Undangan tidak ditemukan atau tidak valid",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memvalidasi undangan",
+		})
+	}
+
+	statusLower := strings.ToLower(strings.TrimSpace(invitation.Status))
+	switch statusLower {
+	case "accepted":
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Undangan sudah digunakan dan tidak dapat digunakan kembali",
+		})
+	case "revoked":
+		return c.Status(fiber.StatusGone).JSON(models.ErrorResponse{
+			Message: "Undangan telah dicabut dan tidak dapat digunakan",
+		})
+	case "expired":
+		return c.Status(fiber.StatusGone).JSON(models.ErrorResponse{
+			Message: "Undangan sudah kedaluwarsa",
+		})
+	case "pending":
+		if !invitation.ExpiresAt.After(time.Now()) {
+			return c.Status(fiber.StatusGone).JSON(models.ErrorResponse{
+				Message: "Undangan sudah kedaluwarsa",
+			})
+		}
+	default:
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Undangan tidak dapat digunakan",
+		})
+	}
+
+	return c.JSON(validateOrganizerInvitationResponse{
+		Message: "Undangan valid",
+		Data: &validateOrganizerInvitationData{
+			Email:     invitation.Email,
+			ExpiresAt: invitation.ExpiresAt,
+			Status:    statusLower,
+		},
 	})
 }

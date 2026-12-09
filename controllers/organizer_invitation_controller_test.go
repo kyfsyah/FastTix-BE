@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"fasttix-backend/config"
 	"fasttix-backend/middleware"
@@ -123,6 +124,12 @@ type stubOrgInviteDBState struct {
 	storedTokenHash    string
 	storedEmail        string
 	revokedAfterFail   atomic.Bool
+
+	inviteExists     bool
+	inviteEmail      string
+	inviteStatus     string
+	inviteExpiresAt  time.Time
+	queriedTokenHash string
 }
 
 var stubOrgInviteDriverCounter atomic.Int64
@@ -167,6 +174,32 @@ func (c *stubOrgInviteConn) QueryContext(_ context.Context, query string, args [
 	}
 	if strings.Contains(qLower, `from "organizer_registration_invitations"`) && strings.Contains(qLower, "count(") {
 		return &stubGenericRows{cols: []string{"count"}, rows: [][]driver.Value{{c.state.pendingInviteCount}}}, nil
+	}
+	if strings.Contains(qLower, `from "organizer_registration_invitations"`) {
+		if len(args) >= 1 {
+			if h, ok := args[0].Value.(string); ok {
+				c.state.queriedTokenHash = h
+			}
+		}
+		if !c.state.inviteExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		email := c.state.inviteEmail
+		if email == "" {
+			email = "organizer@example.com"
+		}
+		status := c.state.inviteStatus
+		if status == "" {
+			status = "pending"
+		}
+		expiresAt := c.state.inviteExpiresAt
+		if expiresAt.IsZero() {
+			expiresAt = time.Now().Add(24 * time.Hour)
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "email", "invited_by", "token_hash", "status", "expires_at", "created_at", "updated_at"},
+			rows: [][]driver.Value{{int64(7), email, int64(1), c.state.queriedTokenHash, status, expiresAt, time.Now(), time.Now()}},
+		}, nil
 	}
 	if strings.Contains(qLower, `insert into "organizer_registration_invitations"`) {
 		if c.state.insertErr != nil {
@@ -413,6 +446,146 @@ func TestOrganizerRegistrationInvitation_WithStubDB(t *testing.T) {
 		}
 		if parsed.Data.Status != "pending" || parsed.Data.InvitedBy == nil || *parsed.Data.InvitedBy != 42 {
 			t.Errorf("unexpected invitation data: %+v", parsed.Data)
+		}
+	})
+}
+
+func TestValidateOrganizerRegistrationInvitation(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	validToken := strings.Repeat("a1", 32) // 64 hex chars
+	sum := sha256.Sum256([]byte(validToken))
+	expectedHash := hex.EncodeToString(sum[:])
+
+	t.Run("empty and invalid token format return 400", func(t *testing.T) {
+		config.DB = nil
+		app := fiber.New()
+		app.Get("/api/organizer-registration-invitations/validate", ValidateOrganizerRegistrationInvitation)
+
+		badPaths := []string{
+			"/api/organizer-registration-invitations/validate",
+			"/api/organizer-registration-invitations/validate?token=",
+			"/api/organizer-registration-invitations/validate?token=short",
+			"/api/organizer-registration-invitations/validate?token=" + strings.Repeat("z1", 32), // non-hex
+		}
+		for _, p := range badPaths {
+			resp, err := app.Test(httptest.NewRequest("GET", p, nil))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusBadRequest {
+				t.Errorf("GET %s = %d, expected 400", p, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("token lookup states and hash matching", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			state           *stubOrgInviteDBState
+			expectedCode    int
+			expectedMsgPart string
+		}{
+			{
+				name:            "token not found returns 404",
+				state:           &stubOrgInviteDBState{inviteExists: false},
+				expectedCode:    fiber.StatusNotFound,
+				expectedMsgPart: "tidak ditemukan",
+			},
+			{
+				name: "valid pending non-expired token returns 200",
+				state: &stubOrgInviteDBState{
+					inviteExists:    true,
+					inviteEmail:     "neworg@example.com",
+					inviteStatus:    "pending",
+					inviteExpiresAt: time.Now().Add(2 * time.Hour),
+				},
+				expectedCode:    fiber.StatusOK,
+				expectedMsgPart: "Undangan valid",
+			},
+			{
+				name: "pending token with past expires_at returns 410",
+				state: &stubOrgInviteDBState{
+					inviteExists:    true,
+					inviteEmail:     "neworg@example.com",
+					inviteStatus:    "pending",
+					inviteExpiresAt: time.Now().Add(-1 * time.Minute),
+				},
+				expectedCode:    fiber.StatusGone,
+				expectedMsgPart: "kedaluwarsa",
+			},
+			{
+				name: "expired status returns 410",
+				state: &stubOrgInviteDBState{
+					inviteExists:    true,
+					inviteStatus:    "expired",
+					inviteExpiresAt: time.Now().Add(2 * time.Hour),
+				},
+				expectedCode:    fiber.StatusGone,
+				expectedMsgPart: "kedaluwarsa",
+			},
+			{
+				name: "accepted invitation returns 409",
+				state: &stubOrgInviteDBState{
+					inviteExists:    true,
+					inviteStatus:    "accepted",
+					inviteExpiresAt: time.Now().Add(2 * time.Hour),
+				},
+				expectedCode:    fiber.StatusConflict,
+				expectedMsgPart: "sudah digunakan",
+			},
+			{
+				name: "revoked invitation returns 410",
+				state: &stubOrgInviteDBState{
+					inviteExists:    true,
+					inviteStatus:    "revoked",
+					inviteExpiresAt: time.Now().Add(2 * time.Hour),
+				},
+				expectedCode:    fiber.StatusGone,
+				expectedMsgPart: "dicabut",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				setupStubOrgInviteDB(t, tc.state)
+
+				app := fiber.New()
+				// Public route: no auth middleware or Authorization header
+				app.Get("/api/organizer-registration-invitations/validate", ValidateOrganizerRegistrationInvitation)
+
+				resp, err := app.Test(httptest.NewRequest("GET", "/api/organizer-registration-invitations/validate?token="+validToken, nil))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				bodyBytes, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode != tc.expectedCode {
+					t.Fatalf("status = %d, expected %d, body = %s", resp.StatusCode, tc.expectedCode, string(bodyBytes))
+				}
+
+				if tc.state.queriedTokenHash != expectedHash {
+					t.Errorf("queriedTokenHash = %q, expected SHA-256 = %q", tc.state.queriedTokenHash, expectedHash)
+				}
+
+				bodyStr := string(bodyBytes)
+				if strings.Contains(bodyStr, validToken) || strings.Contains(bodyStr, expectedHash) || strings.Contains(bodyStr, "token_hash") {
+					t.Errorf("response must not expose raw token or token_hash: %s", bodyStr)
+				}
+				if !strings.Contains(bodyStr, tc.expectedMsgPart) {
+					t.Errorf("expected response body to contain %q, got %s", tc.expectedMsgPart, bodyStr)
+				}
+
+				if tc.expectedCode == fiber.StatusOK {
+					var parsed validateOrganizerInvitationResponse
+					if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+						t.Fatalf("unmarshal error: %v", err)
+					}
+					if parsed.Data == nil || parsed.Data.Email != "neworg@example.com" || parsed.Data.Status != "pending" {
+						t.Errorf("unexpected validate data: %+v", parsed.Data)
+					}
+				}
+			})
 		}
 	})
 }

@@ -120,5 +120,6 @@ func SetupRoutes(app *fiber.App) {
 	api.Delete("/users/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteUser)
 
 	// Organizer Registration Invitation routes (Admin / Superadmin)
+	api.Get("/organizer-registration-invitations/validate", controllers.ValidateOrganizerRegistrationInvitation)
 	api.Post("/organizer-registration-invitations", middleware.Protected, middleware.AdminOnly, controllers.CreateOrganizerRegistrationInvitation)
 }
