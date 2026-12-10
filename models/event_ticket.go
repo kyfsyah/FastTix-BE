@@ -4,8 +4,8 @@ import "time"
 
 type EventTicket struct {
 	ID          int       `gorm:"primaryKey;autoIncrement" json:"id"`
-	EventID     int       `gorm:"column:event_id;not null;uniqueIndex:idx_event_tickets_event_kategori;uniqueIndex:idx_event_tickets_event_venue_area" json:"event_id"`
-	KategoriID  int       `gorm:"column:kategori_id;not null;uniqueIndex:idx_event_tickets_event_kategori" json:"kategori_id"`
+	EventID     int       `gorm:"column:event_id;not null;uniqueIndex:idx_event_tickets_event_venue_area" json:"event_id"`
+	KategoriID  int       `gorm:"column:kategori_id;not null" json:"kategori_id"`
 	VenueAreaID int64     `gorm:"column:venue_area_id;not null;uniqueIndex:idx_event_tickets_event_venue_area;index:idx_event_tickets_venue_area_id" json:"venue_area_id"`
 	Harga       int64     `gorm:"column:harga;not null" json:"harga"` // Nilai bilangan bulat Rupiah (>= 0)
 	Kuota       int       `gorm:"column:kuota;not null" json:"kuota"`

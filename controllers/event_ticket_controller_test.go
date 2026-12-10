@@ -879,6 +879,13 @@ func TestEventTicketControllers_VenueAreaWithStubDB(t *testing.T) {
 				expectedCode: fiber.StatusConflict,
 			},
 			{
+				name:         "same kategori_id with different venue_area_id in same event returns 201",
+				body:         `{"kategori_id":1,"venue_area_id":4,"harga":250000,"kuota":100}`,
+				state:        stubEventTicketDBState{eventVenueID: &venueID1, categoryExists: true, areaExists: true, areaID: 4, areaVenueID: 10, areaCapacity: 200, dupKategoriCount: 1, dupAreaCount: 0, ticketExists: true, ticketAreaID: 4},
+				expectedCode: fiber.StatusCreated,
+				checkArea:    true,
+			},
+			{
 				name:         "valid create returns 201 with venue_area",
 				body:         `{"kategori_id":1,"venue_area_id":4,"harga":250000,"kuota":100}`,
 				state:        stubEventTicketDBState{eventVenueID: &venueID1, categoryExists: true, areaExists: true, areaID: 4, areaVenueID: 10, areaCapacity: 200, ticketExists: true, ticketAreaID: 4},
@@ -965,6 +972,13 @@ func TestEventTicketControllers_VenueAreaWithStubDB(t *testing.T) {
 				body:         `{"kuota":2}`,
 				state:        stubEventTicketDBState{eventVenueID: &venueID1, ticketExists: true, ticketAreaID: 4, ticketTerjual: 5, areaExists: true, areaID: 4, areaVenueID: 10, areaCapacity: 200},
 				expectedCode: fiber.StatusBadRequest,
+			},
+			{
+				name:         "update to same kategori_id used by another ticket on different area returns 200",
+				method:       "PATCH",
+				body:         `{"kategori_id":2}`,
+				state:        stubEventTicketDBState{eventVenueID: &venueID1, ticketExists: true, ticketAreaID: 4, ticketTerjual: 0, categoryExists: true, areaExists: true, areaID: 4, areaVenueID: 10, areaCapacity: 200, dupKategoriCount: 1, dupAreaCount: 0},
+				expectedCode: fiber.StatusOK,
 			},
 			{
 				name:         "valid update venue_area when terjual == 0 returns 200 with venue_area",

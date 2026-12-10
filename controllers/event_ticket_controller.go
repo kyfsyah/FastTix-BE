@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"fasttix-backend/config"
@@ -41,11 +40,10 @@ type eventTicketListResponse struct {
 
 var (
 	errTicketCategoryNotFound        = errors.New("kategori tiket tidak ditemukan")
-	errDuplicateEventTicketCategory  = errors.New("kategori tiket sudah terdaftar pada event ini")
 	errEventHasNoVenue               = errors.New("event belum memiliki venue")
 	errVenueAreaNotFound             = errors.New("area venue tidak ditemukan")
 	errVenueAreaVenueMismatch        = errors.New("area venue tidak termasuk dalam venue yang digunakan oleh event ini")
-	errDuplicateEventTicketVenueArea = errors.New("area venue sudah digunakan oleh kategori tiket lain pada event ini")
+	errDuplicateEventTicketVenueArea = errors.New("area venue sudah digunakan oleh tiket lain pada event ini")
 	errKuotaExceedsAreaCapacity      = errors.New("kuota tiket tidak boleh melebihi kapasitas area venue")
 	errCannotChangeVenueAreaWithSale = errors.New("area venue tidak dapat diubah karena tiket sudah memiliki penjualan")
 	errKuotaLessThanTerjual          = errors.New("kuota tidak boleh lebih kecil dari jumlah tiket yang sudah terjual")
@@ -332,20 +330,6 @@ func CreateEventTicket(c *fiber.Ctx) error {
 		})
 	}
 
-	var dupCount int64
-	if err := config.DB.WithContext(c.UserContext()).Model(&models.EventTicket{}).
-		Where("event_id = ? AND kategori_id = ?", event.ID, *req.KategoriID).
-		Count(&dupCount).Error; err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal memeriksa duplikasi kategori tiket event",
-		})
-	}
-	if dupCount > 0 {
-		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-			Message: "Kategori tiket sudah terdaftar pada event ini",
-		})
-	}
-
 	var dupAreaCount int64
 	if err := config.DB.WithContext(c.UserContext()).Model(&models.EventTicket{}).
 		Where("event_id = ? AND venue_area_id = ?", event.ID, *req.VenueAreaID).
@@ -356,7 +340,7 @@ func CreateEventTicket(c *fiber.Ctx) error {
 	}
 	if dupAreaCount > 0 {
 		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-			Message: "Area venue sudah digunakan oleh kategori tiket lain pada event ini",
+			Message: "Area venue sudah digunakan oleh tiket lain pada event ini",
 		})
 	}
 
@@ -371,13 +355,8 @@ func CreateEventTicket(c *fiber.Ctx) error {
 
 	if err := config.DB.WithContext(c.UserContext()).Create(&ticket).Error; err != nil {
 		if isUniqueConstraintError(err) {
-			if strings.Contains(strings.ToLower(err.Error()), "venue_area") {
-				return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-					Message: "Area venue sudah digunakan oleh kategori tiket lain pada event ini",
-				})
-			}
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Kategori tiket sudah terdaftar pada event ini",
+				Message: "Area venue sudah digunakan oleh tiket lain pada event ini",
 			})
 		}
 		if isForeignKeyConstraintError(err) {
@@ -503,16 +482,6 @@ func UpdateEventTicket(c *fiber.Ctx) error {
 				return err
 			}
 
-			var dupCount int64
-			if err := tx.Model(&models.EventTicket{}).
-				Where("event_id = ? AND kategori_id = ? AND id <> ?", ticket.EventID, *req.KategoriID, ticket.ID).
-				Count(&dupCount).Error; err != nil {
-				return err
-			}
-			if dupCount > 0 {
-				return errDuplicateEventTicketCategory
-			}
-
 			updates["kategori_id"] = *req.KategoriID
 			ticket.KategoriID = *req.KategoriID
 		}
@@ -626,22 +595,9 @@ func UpdateEventTicket(c *fiber.Ctx) error {
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 				Message: "Area venue tidak dapat diubah karena tiket sudah memiliki penjualan",
 			})
-		case errors.Is(err, errDuplicateEventTicketVenueArea):
+		case errors.Is(err, errDuplicateEventTicketVenueArea), isUniqueConstraintError(err):
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Area venue sudah digunakan oleh kategori tiket lain pada event ini",
-			})
-		case errors.Is(err, errDuplicateEventTicketCategory):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Kategori tiket sudah terdaftar pada event ini",
-			})
-		case isUniqueConstraintError(err):
-			if strings.Contains(strings.ToLower(err.Error()), "venue_area") {
-				return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-					Message: "Area venue sudah digunakan oleh kategori tiket lain pada event ini",
-				})
-			}
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Kategori tiket sudah terdaftar pada event ini",
+				Message: "Area venue sudah digunakan oleh tiket lain pada event ini",
 			})
 		default:
 			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
