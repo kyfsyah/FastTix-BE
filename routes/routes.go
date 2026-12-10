@@ -127,4 +127,6 @@ func SetupRoutes(app *fiber.App) {
 	// Upload routes (Protected + Admin / Superadmin / Active Organizer)
 	api.Post("/uploads/event-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadEventPhoto)
 	api.Post("/uploads/organizer-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadOrganizerPhoto)
+	api.Post("/uploads/band-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadBandPhoto)
+	api.Post("/uploads/singer-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadSingerPhoto)
 }

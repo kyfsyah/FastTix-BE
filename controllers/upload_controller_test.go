@@ -143,8 +143,15 @@ func TestUploadEndpoints_Authorization(t *testing.T) {
 		app := fiber.New()
 		app.Post("/api/uploads/event-photo", middleware.Protected, middleware.AdminOrOrganizer, UploadEventPhoto)
 		app.Post("/api/uploads/organizer-photo", middleware.Protected, middleware.AdminOrOrganizer, UploadOrganizerPhoto)
+		app.Post("/api/uploads/band-photo", middleware.Protected, middleware.AdminOrOrganizer, UploadBandPhoto)
+		app.Post("/api/uploads/singer-photo", middleware.Protected, middleware.AdminOrOrganizer, UploadSingerPhoto)
 
-		for _, path := range []string{"/api/uploads/event-photo", "/api/uploads/organizer-photo"} {
+		for _, path := range []string{
+			"/api/uploads/event-photo",
+			"/api/uploads/organizer-photo",
+			"/api/uploads/band-photo",
+			"/api/uploads/singer-photo",
+		} {
 			resp, _ := app.Test(httptest.NewRequest(http.MethodPost, path, nil))
 			if resp.StatusCode != fiber.StatusUnauthorized {
 				t.Errorf("%s without token = %d, expected 401", path, resp.StatusCode)
@@ -178,17 +185,54 @@ func TestUploadEndpoints_Authorization(t *testing.T) {
 		})
 		app.Post("/api/uploads/event-photo", UploadEventPhoto)
 		app.Post("/api/uploads/organizer-photo", UploadOrganizerPhoto)
+		app.Post("/api/uploads/band-photo", UploadBandPhoto)
+		app.Post("/api/uploads/singer-photo", UploadSingerPhoto)
 
-		req1 := buildMultipartUploadRequest(t, "/api/uploads/event-photo", "file", "a.jpg", sampleJPEGBytes(), nil)
-		resp1, _ := app.Test(req1)
-		if resp1.StatusCode != fiber.StatusForbidden {
-			t.Errorf("organizer without active membership = %d, expected 403", resp1.StatusCode)
+		for _, path := range []string{"/api/uploads/event-photo", "/api/uploads/band-photo", "/api/uploads/singer-photo"} {
+			req := buildMultipartUploadRequest(t, path, "file", "a.jpg", sampleJPEGBytes(), nil)
+			resp, _ := app.Test(req)
+			if resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("organizer without active membership on %s = %d, expected 403", path, resp.StatusCode)
+			}
 		}
 
 		req2 := buildMultipartUploadRequest(t, "/api/uploads/organizer-photo", "file", "a.jpg", sampleJPEGBytes(), map[string]string{"organizer_id": "99"})
 		resp2, _ := app.Test(req2)
 		if resp2.StatusCode != fiber.StatusForbidden {
 			t.Errorf("organizer with non-member organizer_id = %d, expected 403", resp2.StatusCode)
+		}
+	})
+
+	t.Run("Active organizer with event_manager role can upload band and singer photos", func(t *testing.T) {
+		origUpload := uploadToSupabaseStorageFunc
+		defer func() { uploadToSupabaseStorageFunc = origUpload }()
+		uploadToSupabaseStorageFunc = func(_ context.Context, bucket, fileName, _ string, _ []byte) (string, error) {
+			return fmt.Sprintf("https://demo.supabase.co/storage/v1/object/public/%s/%s", bucket, fileName), nil
+		}
+
+		setupStubUploadDB(t, &stubUploadDBState{
+			activeMemberCount: 1,
+			memberExists:      true,
+			memberRole:        "event_manager",
+			memberStatus:      "active",
+			orgStatus:         "active",
+		})
+
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", 10)
+			c.Locals("userRole", "organizer")
+			return c.Next()
+		})
+		app.Post("/api/uploads/band-photo", UploadBandPhoto)
+		app.Post("/api/uploads/singer-photo", UploadSingerPhoto)
+
+		for _, path := range []string{"/api/uploads/band-photo", "/api/uploads/singer-photo"} {
+			req := buildMultipartUploadRequest(t, path, "file", "photo.jpg", sampleJPEGBytes(), nil)
+			resp, _ := app.Test(req)
+			if resp.StatusCode != fiber.StatusCreated {
+				t.Errorf("active organizer upload %s = %d, expected 201", path, resp.StatusCode)
+			}
 		}
 	})
 
@@ -233,6 +277,8 @@ func TestUploadEndpoints_FileValidationAndStorageUpload(t *testing.T) {
 		})
 		app.Post("/api/uploads/event-photo", UploadEventPhoto)
 		app.Post("/api/uploads/organizer-photo", UploadOrganizerPhoto)
+		app.Post("/api/uploads/band-photo", UploadBandPhoto)
+		app.Post("/api/uploads/singer-photo", UploadSingerPhoto)
 		return app
 	}
 
@@ -325,6 +371,24 @@ func TestUploadEndpoints_FileValidationAndStorageUpload(t *testing.T) {
 				content:        sampleWEBPBytes(),
 				expectedExt:    ".webp",
 				expectedMIME:   "image/webp",
+			},
+			{
+				name:           "band photo JPEG",
+				path:           "/api/uploads/band-photo",
+				expectedBucket: "band-photos",
+				fileName:       "band.jpg",
+				content:        sampleJPEGBytes(),
+				expectedExt:    ".jpg",
+				expectedMIME:   "image/jpeg",
+			},
+			{
+				name:           "singer photo PNG",
+				path:           "/api/uploads/singer-photo",
+				expectedBucket: "singer-photos",
+				fileName:       "singer.png",
+				content:        samplePNGBytes(),
+				expectedExt:    ".png",
+				expectedMIME:   "image/png",
 			},
 		}
 

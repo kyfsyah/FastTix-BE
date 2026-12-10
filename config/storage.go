@@ -80,12 +80,19 @@ func UploadToSupabaseStorage(ctx context.Context, bucket, fileName, contentType 
 
 	resp, err := storageHTTPClient.Do(req)
 	if err != nil {
-		return "", errors.New("gagal menghubungi layanan Supabase Storage")
+		return "", fmt.Errorf("gagal menghubungi layanan Supabase Storage: %v", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	respBodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		safeBody := strings.TrimSpace(string(respBodyBytes))
+		if cfg.ServiceRoleKey != "" {
+			safeBody = strings.ReplaceAll(safeBody, cfg.ServiceRoleKey, "[REDACTED]")
+		}
+		if safeBody != "" {
+			return "", fmt.Errorf("gagal mengunggah file ke Supabase Storage (status %d): %s", resp.StatusCode, safeBody)
+		}
 		return "", fmt.Errorf("gagal mengunggah file ke Supabase Storage (status %d)", resp.StatusCode)
 	}
 

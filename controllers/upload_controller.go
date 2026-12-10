@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ import (
 const (
 	bucketEventPhotos     = "event-photos"
 	bucketOrganizerPhotos = "organizer-photos"
+	bucketBandPhotos      = "band-photos"
+	bucketSingerPhotos    = "singer-photos"
 	maxUploadFileSize     = 5 * 1024 * 1024 // 5 MB
 )
 
@@ -162,6 +165,7 @@ func handlePhotoUpload(c *fiber.Ctx, bucket, successMessage string, allowedOrgRo
 
 	publicURL, err := uploadToSupabaseStorageFunc(c.UserContext(), bucket, fileName, detectedMIME, data)
 	if err != nil {
+		log.Printf("[UPLOAD ERROR] bucket=%s file=%s mime=%s size=%d err=%v", bucket, fileName, detectedMIME, len(data), err)
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
 			Message: "Gagal mengunggah foto ke penyimpanan",
 		})
@@ -183,4 +187,14 @@ func UploadEventPhoto(c *fiber.Ctx) error {
 // UploadOrganizerPhoto - POST /api/uploads/organizer-photo (Protected + AdminOrOrganizer)
 func UploadOrganizerPhoto(c *fiber.Ctx) error {
 	return handlePhotoUpload(c, bucketOrganizerPhotos, "Logo organizer berhasil diunggah", "owner", "admin")
+}
+
+// UploadBandPhoto - POST /api/uploads/band-photo (Protected + AdminOrOrganizer)
+func UploadBandPhoto(c *fiber.Ctx) error {
+	return handlePhotoUpload(c, bucketBandPhotos, "Foto band berhasil diunggah", "owner", "admin", "event_manager")
+}
+
+// UploadSingerPhoto - POST /api/uploads/singer-photo (Protected + AdminOrOrganizer)
+func UploadSingerPhoto(c *fiber.Ctx) error {
+	return handlePhotoUpload(c, bucketSingerPhotos, "Foto penyanyi berhasil diunggah", "owner", "admin", "event_manager")
 }
