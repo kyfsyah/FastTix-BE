@@ -123,4 +123,8 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/organizer-registration-invitations/validate", controllers.ValidateOrganizerRegistrationInvitation)
 	api.Post("/organizer-registration-invitations/accept", controllers.AcceptOrganizerRegistrationInvitation)
 	api.Post("/organizer-registration-invitations", middleware.Protected, middleware.AdminOnly, controllers.CreateOrganizerRegistrationInvitation)
+
+	// Upload routes (Protected + Admin / Superadmin / Active Organizer)
+	api.Post("/uploads/event-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadEventPhoto)
+	api.Post("/uploads/organizer-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadOrganizerPhoto)
 }

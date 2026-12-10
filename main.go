@@ -24,8 +24,10 @@ func main() {
 	// Ensure connection pool is closed on exit
 	defer config.CloseDB()
 
-	// Initialize Fiber app
-	app := fiber.New()
+	// Initialize Fiber app (allow 5 MB file upload + multipart overhead)
+	app := fiber.New(fiber.Config{
+		BodyLimit: 6 * 1024 * 1024,
+	})
 
 	// Enable CORS
 	app.Use(cors.New(cors.Config{
