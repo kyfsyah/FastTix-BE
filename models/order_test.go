@@ -76,7 +76,9 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 		NamaPemesan:  "Budi",
 		EmailPemesan: "budi@example.com",
 		NoHP:         "081234567890",
-		TotalHarga:   300000,
+		Subtotal:     300000,
+		AdminFee:     5000,
+		TotalHarga:   305000,
 		Status:       "pending",
 		OrderItems: []OrderItem{
 			{
@@ -96,10 +98,18 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 		t.Fatalf("json.Marshal error: %v", err)
 	}
 	s := string(raw)
-	if !strings.Contains(s, `"total_harga":300000`) || !strings.Contains(s, `"harga":150000`) || !strings.Contains(s, `"subtotal":300000`) {
+	if !strings.Contains(s, `"subtotal":300000`) || !strings.Contains(s, `"admin_fee":5000`) || !strings.Contains(s, `"total_harga":305000`) || !strings.Contains(s, `"harga":150000`) {
 		t.Errorf("expected integer money fields in JSON, got %s", s)
 	}
 	if strings.Contains(s, `"user_id"`) || strings.Contains(s, `"expired_at"`) || strings.Contains(s, `"paid_at"`) {
 		t.Errorf("nullable nil fields should be omitted, got %s", s)
+	}
+
+	var decoded Order
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal error: %v", err)
+	}
+	if decoded.Subtotal != 300000 || decoded.AdminFee != 5000 || decoded.TotalHarga != 305000 {
+		t.Errorf("unexpected decoded money fields: subtotal=%d admin_fee=%d total_harga=%d", decoded.Subtotal, decoded.AdminFee, decoded.TotalHarga)
 	}
 }

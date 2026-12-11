@@ -95,6 +95,8 @@ type Order struct {
 	NamaPemesan  string     `gorm:"column:nama_pemesan;type:varchar(150);not null" json:"nama_pemesan"`
 	EmailPemesan string     `gorm:"column:email_pemesan;type:varchar(150);not null" json:"email_pemesan"`
 	NoHP         string     `gorm:"column:no_hp;type:varchar(20);not null" json:"no_hp"`
+	Subtotal     Rupiah     `gorm:"column:subtotal;type:numeric;not null;default:0" json:"subtotal"`
+	AdminFee     Rupiah     `gorm:"column:admin_fee;type:numeric;not null;default:0" json:"admin_fee"`
 	TotalHarga   Rupiah     `gorm:"column:total_harga;type:numeric;not null" json:"total_harga"`
 	Status       string     `gorm:"column:status;type:varchar(20);not null;default:'pending'" json:"status"` // pending, paid, cancelled, expired
 	ExpiredAt    *time.Time `gorm:"column:expired_at;type:timestamp" json:"expired_at,omitempty"`
