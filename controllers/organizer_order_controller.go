@@ -1,7 +1,11 @@
 package controllers
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -30,11 +34,38 @@ type offlineOrderResponse struct {
 	Payment *models.Payment `json:"payment,omitempty"`
 }
 
+type confirmOfflinePaymentRequest struct {
+	CatatanAdmin *string `json:"catatan_admin"`
+}
+
+type confirmOfflinePaymentData struct {
+	OrderID       int64  `json:"order_id"`
+	Status        string `json:"status"`
+	PaymentStatus string `json:"payment_status"`
+	TotalTiket    int    `json:"total_tiket"`
+}
+
+type confirmOfflinePaymentResponse struct {
+	Message string                     `json:"message"`
+	Data    *confirmOfflinePaymentData `json:"data,omitempty"`
+}
+
 var (
 	errOfflineTicketEventMismatch    = errors.New("tiket event tidak termasuk dalam event yang dipilih")
 	errOfflineOrderFreeNotSupported  = errors.New("tiket gratis belum didukung untuk offline order")
 	errOfflineTicketCategoryNotFound = errors.New("kategori tiket tidak ditemukan")
 	errOfflineVenueAreaNotFound      = errors.New("area venue tidak ditemukan")
+
+	errConfirmOrderNotFound        = errors.New("order tidak ditemukan")
+	errConfirmOrderNotOffline      = errors.New("hanya order offline yang dapat dikonfirmasi melalui endpoint ini")
+	errConfirmOrderNotPending      = errors.New("status order sudah tidak pending")
+	errConfirmPaymentNotFound      = errors.New("data pembayaran order tidak ditemukan")
+	errConfirmPaymentNotPending    = errors.New("status pembayaran sudah tidak pending")
+	errConfirmPaymentMethodInvalid = errors.New("metode pembayaran tidak valid untuk konfirmasi offline")
+	errConfirmOrderItemsEmpty      = errors.New("order tidak memiliki item tiket")
+	errConfirmOrderItemInvalidQty  = errors.New("quantity item tiket harus lebih dari nol")
+	errConfirmTicketsAlreadyIssued = errors.New("tiket untuk pesanan ini sudah pernah diterbitkan")
+	errConfirmDuplicateTicketCode  = errors.New("terjadi konflik kode atau token tiket, silakan coba lagi")
 )
 
 var validOfflinePaymentMethods = map[string]bool{
@@ -396,5 +427,456 @@ func CreateOfflineOrder(c *fiber.Ctx) error {
 		Message: "Order offline berhasil dibuat",
 		Data:    &createdOrder,
 		Payment: &createdPayment,
+	})
+}
+
+func generateTicketCode(now time.Time) (string, error) {
+	randBytes := make([]byte, 8)
+	if _, err := rand.Read(randBytes); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("TIX-%s-%s", now.UTC().Format("20060102"), strings.ToUpper(hex.EncodeToString(randBytes))), nil
+}
+
+func generateUUIDv4() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func parseConfirmOfflinePaymentNote(c *fiber.Ctx) (*string, error) {
+	if len(bytes.TrimSpace(c.Body())) == 0 {
+		return nil, nil
+	}
+
+	req := new(confirmOfflinePaymentRequest)
+	if err := c.BodyParser(req); err != nil {
+		return nil, errors.New("Format request tidak valid")
+	}
+	if req.CatatanAdmin == nil {
+		return nil, nil
+	}
+
+	trimmed := strings.TrimSpace(*req.CatatanAdmin)
+	if trimmed == "" {
+		return nil, nil
+	}
+	return &trimmed, nil
+}
+
+func resolveOrderEvent(db *gorm.DB, orderItems []models.OrderItem) (*models.Event, error) {
+	if len(orderItems) == 0 {
+		return nil, errConfirmOrderItemsEmpty
+	}
+
+	ticketIDSet := make(map[int64]bool, len(orderItems))
+	ticketIDs := make([]int64, 0, len(orderItems))
+	for _, item := range orderItems {
+		if item.Quantity <= 0 {
+			return nil, errConfirmOrderItemInvalidQty
+		}
+		if item.EventTicketID <= 0 {
+			return nil, errOrderTicketNotFound
+		}
+		if !ticketIDSet[item.EventTicketID] {
+			ticketIDSet[item.EventTicketID] = true
+			ticketIDs = append(ticketIDs, item.EventTicketID)
+		}
+	}
+
+	var eventTickets []models.EventTicket
+	if err := db.Where("id IN ?", ticketIDs).Find(&eventTickets).Error; err != nil {
+		return nil, err
+	}
+
+	ticketsByID := make(map[int64]models.EventTicket, len(eventTickets))
+	for _, et := range eventTickets {
+		ticketsByID[int64(et.ID)] = et
+	}
+
+	targetEventID := 0
+	for _, item := range orderItems {
+		et, ok := ticketsByID[item.EventTicketID]
+		if !ok {
+			return nil, errOrderTicketNotFound
+		}
+		if targetEventID == 0 {
+			targetEventID = et.EventID
+		} else if et.EventID != targetEventID {
+			return nil, errOrderDifferentEvents
+		}
+	}
+
+	var event models.Event
+	if err := db.First(&event, targetEventID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errOrderEventNotFound
+		}
+		return nil, err
+	}
+
+	return &event, nil
+}
+
+func buildTicketsForOrderItems(orderItems []models.OrderItem, issuedAt time.Time) ([]models.Ticket, error) {
+	var totalCountInt64 int64
+	for _, item := range orderItems {
+		if item.Quantity <= 0 {
+			return nil, errConfirmOrderItemInvalidQty
+		}
+		var err error
+		totalCountInt64, err = safeAddInt64(totalCountInt64, int64(item.Quantity))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if totalCountInt64 > int64(^uint(0)>>1) {
+		return nil, errOrderAmountOverflow
+	}
+	totalCount := int(totalCountInt64)
+
+	tickets := make([]models.Ticket, 0, totalCount)
+	usedCodes := make(map[string]bool, totalCount)
+	usedTokens := make(map[string]bool, totalCount)
+
+	for _, item := range orderItems {
+		for i := 0; i < item.Quantity; i++ {
+			var kode string
+			for attempt := 0; attempt < 5; attempt++ {
+				candidate, err := generateTicketCode(issuedAt)
+				if err != nil {
+					return nil, err
+				}
+				if !usedCodes[candidate] {
+					kode = candidate
+					usedCodes[candidate] = true
+					break
+				}
+			}
+			if kode == "" {
+				return nil, errConfirmDuplicateTicketCode
+			}
+
+			var qrToken string
+			for attempt := 0; attempt < 5; attempt++ {
+				candidate, err := generateUUIDv4()
+				if err != nil {
+					return nil, err
+				}
+				if !usedTokens[candidate] {
+					qrToken = candidate
+					usedTokens[candidate] = true
+					break
+				}
+			}
+			if qrToken == "" {
+				return nil, errConfirmDuplicateTicketCode
+			}
+
+			issuedAtCopy := issuedAt
+			tickets = append(tickets, models.Ticket{
+				OrderItemID: item.ID,
+				KodeTiket:   kode,
+				QRToken:     qrToken,
+				Status:      "valid",
+				IssuedAt:    &issuedAtCopy,
+			})
+		}
+	}
+
+	return tickets, nil
+}
+
+// ConfirmOfflineOrderPayment - POST /api/organizer/orders/:id/confirm-payment (Protected + AdminOrOrganizer)
+func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
+	actorID, actorRole := getAuthUser(c)
+	if actorID <= 0 || actorRole == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Unauthorized: Sesi autentikasi tidak ditemukan",
+		})
+	}
+	if !middleware.IsGlobalAdmin(actorRole) && actorRole != "organizer" {
+		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+			Message: "Forbidden: Anda tidak memiliki izin untuk mengonfirmasi pembayaran offline",
+		})
+	}
+
+	orderID, err := parseOrderIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	catatanAdmin, err := parseConfirmOfflinePaymentNote(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	ctxDB := config.DB.WithContext(c.UserContext())
+
+	var order models.Order
+	if err := ctxDB.First(&order, orderID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Order tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mencari data order",
+		})
+	}
+
+	var preOrderItems []models.OrderItem
+	if err := ctxDB.Where("order_id = ?", order.ID).Order("id ASC").Find(&preOrderItems).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil item order",
+		})
+	}
+
+	event, err := resolveOrderEvent(ctxDB, preOrderItems)
+	if err != nil {
+		switch {
+		case errors.Is(err, errConfirmOrderItemsEmpty):
+			if !middleware.IsGlobalAdmin(actorRole) {
+				return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+					Message: "Forbidden: Event pemilik pesanan tidak dapat diverifikasi",
+				})
+			}
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Order tidak memiliki item tiket",
+			})
+		case errors.Is(err, errConfirmOrderItemInvalidQty):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Quantity setiap item tiket harus lebih dari nol",
+			})
+		case errors.Is(err, errOrderDifferentEvents):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Seluruh item order harus berasal dari event yang sama",
+			})
+		case errors.Is(err, errOrderTicketNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Tiket event pada order tidak ditemukan",
+			})
+		case errors.Is(err, errOrderEventNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Konser tidak ditemukan",
+			})
+		default:
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memverifikasi event pemilik order",
+			})
+		}
+	}
+
+	if statusCode, errMsg := authorizeEventTicketWrite(c, event, "owner", "admin", "event_manager", "ticketing"); statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	totalTiket := 0
+
+	err = ctxDB.Transaction(func(tx *gorm.DB) error {
+		// 1. Lock row order
+		var lockedOrder models.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lockedOrder, orderID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errConfirmOrderNotFound
+			}
+			return err
+		}
+
+		// 2. Validasi ulang sales_channel dan status order
+		if strings.ToLower(strings.TrimSpace(lockedOrder.SalesChannel)) != "offline" {
+			return errConfirmOrderNotOffline
+		}
+		if strings.ToLower(strings.TrimSpace(lockedOrder.Status)) != "pending" {
+			return errConfirmOrderNotPending
+		}
+
+		// 3. Lock row payment
+		var lockedPayment models.Payment
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("order_id = ?", lockedOrder.ID).
+			Order("id ASC").
+			First(&lockedPayment).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errConfirmPaymentNotFound
+			}
+			return err
+		}
+
+		// 4. Validasi ulang status payment dan metode pembayaran
+		if strings.ToLower(strings.TrimSpace(lockedPayment.Status)) != "pending" {
+			return errConfirmPaymentNotPending
+		}
+		metode := strings.ToLower(strings.TrimSpace(lockedPayment.MetodePembayaran))
+		if !validOfflinePaymentMethods[metode] {
+			return errConfirmPaymentMethodInvalid
+		}
+
+		// 5. Ambil seluruh order items dan validasi ulang kesamaan event
+		var orderItems []models.OrderItem
+		if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&orderItems).Error; err != nil {
+			return err
+		}
+		txEvent, err := resolveOrderEvent(tx, orderItems)
+		if err != nil {
+			return err
+		}
+		if txEvent.ID != event.ID {
+			return errOrderDifferentEvents
+		}
+
+		orderItemIDs := make([]int64, len(orderItems))
+		for i, item := range orderItems {
+			orderItemIDs[i] = item.ID
+		}
+
+		// 6. Pastikan tiket belum pernah diterbitkan
+		var existingTicketCount int64
+		if err := tx.Model(&models.Ticket{}).
+			Where("order_item_id IN ?", orderItemIDs).
+			Count(&existingTicketCount).Error; err != nil {
+			return err
+		}
+		if existingTicketCount > 0 {
+			return errConfirmTicketsAlreadyIssued
+		}
+
+		nowUTC := time.Now().UTC()
+		verifierID := int64(actorID)
+
+		// 7. Update payment menjadi verified
+		paymentUpdates := map[string]interface{}{
+			"status":      "verified",
+			"verified_by": verifierID,
+			"verified_at": nowUTC,
+			"updated_at":  nowUTC,
+		}
+		if catatanAdmin != nil {
+			paymentUpdates["catatan_admin"] = *catatanAdmin
+		}
+
+		payRes := tx.Model(&models.Payment{}).
+			Where("id = ? AND status = ?", lockedPayment.ID, "pending").
+			Updates(paymentUpdates)
+		if payRes.Error != nil {
+			return payRes.Error
+		}
+		if payRes.RowsAffected != 1 {
+			return errConfirmPaymentNotPending
+		}
+
+		// 8. Update order menjadi paid
+		orderRes := tx.Model(&models.Order{}).
+			Where("id = ? AND status = ? AND sales_channel = ?", lockedOrder.ID, "pending", "offline").
+			Updates(map[string]interface{}{
+				"status":     "paid",
+				"paid_at":    nowUTC,
+				"updated_at": nowUTC,
+			})
+		if orderRes.Error != nil {
+			return orderRes.Error
+		}
+		if orderRes.RowsAffected != 1 {
+			return errConfirmOrderNotPending
+		}
+
+		// 9. Terbitkan tiket sebanyak quantity tiap order_item
+		ticketsToCreate, err := buildTicketsForOrderItems(orderItems, nowUTC)
+		if err != nil {
+			return err
+		}
+		if err := tx.CreateInBatches(&ticketsToCreate, 500).Error; err != nil {
+			return err
+		}
+
+		totalTiket = len(ticketsToCreate)
+		return nil
+	})
+
+	if err != nil {
+		switch {
+		case errors.Is(err, errConfirmOrderNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Order tidak ditemukan",
+			})
+		case errors.Is(err, errConfirmPaymentNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Data pembayaran order tidak ditemukan",
+			})
+		case errors.Is(err, errOrderTicketNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Tiket event pada order tidak ditemukan",
+			})
+		case errors.Is(err, errOrderEventNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Konser tidak ditemukan",
+			})
+		case errors.Is(err, errConfirmOrderNotOffline):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Hanya order offline yang dapat dikonfirmasi melalui endpoint ini",
+			})
+		case errors.Is(err, errConfirmOrderNotPending):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Order tidak berstatus pending dan tidak dapat dikonfirmasi",
+			})
+		case errors.Is(err, errConfirmPaymentNotPending):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Pembayaran tidak berstatus pending",
+			})
+		case errors.Is(err, errConfirmPaymentMethodInvalid):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Metode pembayaran hanya boleh cash atau transfer untuk konfirmasi offline",
+			})
+		case errors.Is(err, errConfirmOrderItemsEmpty):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Order tidak memiliki item tiket",
+			})
+		case errors.Is(err, errConfirmOrderItemInvalidQty):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Quantity setiap item tiket harus lebih dari nol",
+			})
+		case errors.Is(err, errOrderDifferentEvents):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Seluruh item order harus berasal dari event yang sama",
+			})
+		case errors.Is(err, errConfirmTicketsAlreadyIssued):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Tiket untuk pesanan ini sudah pernah diterbitkan",
+			})
+		case errors.Is(err, errConfirmDuplicateTicketCode), isUniqueConstraintError(err):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Terjadi konflik kode atau token tiket, silakan coba lagi",
+			})
+		default:
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal mengonfirmasi pembayaran dan menerbitkan tiket",
+			})
+		}
+	}
+
+	return c.Status(fiber.StatusOK).JSON(confirmOfflinePaymentResponse{
+		Message: "Pembayaran berhasil dikonfirmasi dan tiket berhasil diterbitkan",
+		Data: &confirmOfflinePaymentData{
+			OrderID:       orderID,
+			Status:        "paid",
+			PaymentStatus: "verified",
+			TotalTiket:    totalTiket,
+		},
 	})
 }

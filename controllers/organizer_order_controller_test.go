@@ -615,3 +615,799 @@ func TestCreateOfflineOrder_WithStubDB(t *testing.T) {
 		}
 	})
 }
+
+func TestTicketGenerators_FormatAndUniqueness(t *testing.T) {
+	now := time.Date(2026, 12, 14, 1, 2, 3, 0, time.UTC)
+	codeRe := regexp.MustCompile(`^TIX-20261214-[0-9A-F]{16}$`)
+	uuidV4Re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	seenCodes := make(map[string]bool, 50)
+	seenTokens := make(map[string]bool, 50)
+
+	for i := 0; i < 50; i++ {
+		code, err := generateTicketCode(now)
+		if err != nil {
+			t.Fatalf("generateTicketCode error: %v", err)
+		}
+		if len(code) > 100 || !codeRe.MatchString(code) {
+			t.Errorf("unexpected ticket code %q (len=%d)", code, len(code))
+		}
+		if seenCodes[code] {
+			t.Errorf("duplicate generated ticket code %q", code)
+		}
+		seenCodes[code] = true
+
+		token, err := generateUUIDv4()
+		if err != nil {
+			t.Fatalf("generateUUIDv4 error: %v", err)
+		}
+		if !uuidV4Re.MatchString(token) {
+			t.Errorf("unexpected UUID v4 token %q", token)
+		}
+		if seenTokens[token] {
+			t.Errorf("duplicate generated QR token %q", token)
+		}
+		seenTokens[token] = true
+	}
+}
+
+func TestConfirmOfflineOrderPayment_AuthorizationAndValidation(t *testing.T) {
+	savedDB := config.DB
+	config.DB = nil
+	defer func() { config.DB = savedDB }()
+
+	t.Run("Protected rejects missing token", func(t *testing.T) {
+		app := fiber.New()
+		app.Post("/api/organizer/orders/:id/confirm-payment", middleware.Protected, middleware.AdminOrOrganizer, ConfirmOfflineOrderPayment)
+		resp, _ := app.Test(httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", nil))
+		if resp.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("status = %d, expected 401", resp.StatusCode)
+		}
+	})
+
+	t.Run("AdminOrOrganizer and handler reject customer role with 403", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", 10)
+			c.Locals("userRole", "customer")
+			return c.Next()
+		})
+		app.Post("/api/organizer/orders/:id/confirm-payment", middleware.AdminOrOrganizer, ConfirmOfflineOrderPayment)
+
+		resp, _ := app.Test(httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", nil))
+		if resp.StatusCode != fiber.StatusForbidden {
+			t.Errorf("customer status = %d, expected 403", resp.StatusCode)
+		}
+	})
+
+	t.Run("invalid order ID and malformed JSON body return 400, valid empty or note body reaches DB guard 500", func(t *testing.T) {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", 1)
+			c.Locals("userRole", "admin")
+			return c.Next()
+		})
+		app.Post("/api/organizer/orders/:id/confirm-payment", ConfirmOfflineOrderPayment)
+
+		cases := []struct {
+			name         string
+			path         string
+			body         string
+			expectedCode int
+		}{
+			{"non-numeric id", "/api/organizer/orders/abc/confirm-payment", `{}`, fiber.StatusBadRequest},
+			{"zero id", "/api/organizer/orders/0/confirm-payment", `{}`, fiber.StatusBadRequest},
+			{"negative id", "/api/organizer/orders/-5/confirm-payment", `{}`, fiber.StatusBadRequest},
+			{"malformed JSON body", "/api/organizer/orders/2/confirm-payment", `{bad`, fiber.StatusBadRequest},
+			{"empty body allowed", "/api/organizer/orders/2/confirm-payment", ``, fiber.StatusInternalServerError},
+			{"empty catatan_admin allowed", "/api/organizer/orders/2/confirm-payment", `{"catatan_admin":"   "}`, fiber.StatusInternalServerError},
+			{"valid catatan_admin reaches DB guard", "/api/organizer/orders/2/confirm-payment", `{"catatan_admin":"Pembayaran cash diterima"}`, fiber.StatusInternalServerError},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var reader io.Reader
+				if tc.body != "" {
+					reader = strings.NewReader(tc.body)
+				}
+				req := httptest.NewRequest(http.MethodPost, tc.path, reader)
+				if tc.body != "" {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				resp, _ := app.Test(req)
+				if resp.StatusCode != tc.expectedCode {
+					t.Errorf("[%s] status = %d, expected %d", tc.name, resp.StatusCode, tc.expectedCode)
+				}
+			})
+		}
+	})
+}
+
+type stubConfirmOrderItemRow struct {
+	id            int64
+	orderID       int64
+	eventTicketID int64
+	quantity      int
+}
+
+type stubInsertedTicket struct {
+	orderItemID int64
+	kodeTiket   string
+	qrToken     string
+	status      string
+	issuedAtSet bool
+}
+
+type stubConfirmPaymentDBState struct {
+	orderExists   bool
+	orderID       int64
+	orderStatus   string
+	salesChannel  string
+	paymentExists bool
+	paymentID     int64
+	paymentStatus string
+	paymentMethod string
+
+	orderItems []stubConfirmOrderItemRow
+	ticketsMap map[int64]stubOrderTicketRow
+
+	eventExists bool
+	eventID     int64
+	eventOrgID  *int64
+
+	memberExists bool
+	memberRole   string
+	memberStatus string
+	orgStatus    string
+
+	existingTicketCount int64
+	paymentRowsAffected int64
+	orderRowsAffected   int64
+	insertTicketsErr    error
+	updatePaymentErr    error
+	updateOrderErr      error
+
+	commitCount       int
+	rollbackCount     int
+	paymentUpdated    int
+	orderUpdated      int
+	terjualUpdated    int
+	ordersForUpdate   bool
+	paymentsForUpdate bool
+	lastPaymentNote   string
+	insertedTickets   []stubInsertedTicket
+}
+
+var stubConfirmPaymentDriverCounter atomic.Int64
+
+type stubConfirmPaymentDriver struct {
+	state *stubConfirmPaymentDBState
+}
+
+func (d *stubConfirmPaymentDriver) Open(_ string) (driver.Conn, error) {
+	return &stubConfirmPaymentConn{state: d.state}, nil
+}
+
+type stubConfirmPaymentTx struct {
+	state *stubConfirmPaymentDBState
+}
+
+func (t *stubConfirmPaymentTx) Commit() error {
+	t.state.commitCount++
+	return nil
+}
+
+func (t *stubConfirmPaymentTx) Rollback() error {
+	t.state.rollbackCount++
+	return nil
+}
+
+type stubConfirmPaymentConn struct {
+	state *stubConfirmPaymentDBState
+}
+
+func (c *stubConfirmPaymentConn) Prepare(_ string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubConfirmPaymentConn) Close() error { return nil }
+func (c *stubConfirmPaymentConn) Begin() (driver.Tx, error) {
+	return &stubConfirmPaymentTx{state: c.state}, nil
+}
+
+func (c *stubConfirmPaymentConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, `update "event_tickets"`) {
+		c.state.terjualUpdated++
+		return driver.RowsAffected(1), nil
+	}
+	if strings.Contains(qLower, `update "payments"`) {
+		if c.state.updatePaymentErr != nil {
+			return nil, c.state.updatePaymentErr
+		}
+		for _, a := range args {
+			if s, ok := a.Value.(string); ok && strings.Contains(s, "cash") {
+				c.state.lastPaymentNote = s
+			}
+		}
+		if c.state.paymentRowsAffected < 0 {
+			return driver.RowsAffected(0), nil
+		}
+		c.state.paymentUpdated++
+		if c.state.paymentRowsAffected > 0 {
+			return driver.RowsAffected(c.state.paymentRowsAffected), nil
+		}
+		return driver.RowsAffected(1), nil
+	}
+	if strings.Contains(qLower, `update "orders"`) {
+		if c.state.updateOrderErr != nil {
+			return nil, c.state.updateOrderErr
+		}
+		if c.state.orderRowsAffected < 0 {
+			return driver.RowsAffected(0), nil
+		}
+		c.state.orderUpdated++
+		if c.state.orderRowsAffected > 0 {
+			return driver.RowsAffected(c.state.orderRowsAffected), nil
+		}
+		return driver.RowsAffected(1), nil
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *stubConfirmPaymentConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &stubGenericRows{cols: []string{"version"}, rows: [][]driver.Value{{"PostgreSQL 15.0"}}}, nil
+	}
+	if strings.Contains(qLower, `from "orders"`) {
+		if strings.Contains(qLower, "for update") {
+			c.state.ordersForUpdate = true
+		}
+		if !c.state.orderExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		oid := c.state.orderID
+		if oid == 0 {
+			oid = 2
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "kode_order", "nama_pemesan", "email_pemesan", "no_hp", "subtotal", "admin_fee", "total_harga", "status", "sales_channel", "created_at", "updated_at"},
+			rows: [][]driver.Value{{oid, "FTX-20261214-AABBCCDD", "Andi", "andi@example.com", "081234567890", int64(200000), int64(10000), int64(210000), c.state.orderStatus, c.state.salesChannel, time.Now(), time.Now()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "order_items"`) {
+		if len(c.state.orderItems) == 0 {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		rows := make([][]driver.Value, 0, len(c.state.orderItems))
+		for _, item := range c.state.orderItems {
+			rows = append(rows, []driver.Value{
+				item.id, item.orderID, item.eventTicketID, "VIP - Tribun A", int64(100000), item.quantity, int64(100000) * int64(item.quantity), time.Now(),
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "order_id", "event_ticket_id", "nama_tiket", "harga", "quantity", "subtotal", "created_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		if len(c.state.ticketsMap) == 0 {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		rows := make([][]driver.Value, 0, len(args))
+		seen := make(map[int64]bool)
+		for _, arg := range args {
+			if id, ok := arg.Value.(int64); ok && !seen[id] {
+				if row, exists := c.state.ticketsMap[id]; exists {
+					seen[id] = true
+					rows = append(rows, []driver.Value{row.id, row.eventID, row.kategoriID, row.venueAreaID, row.harga, row.kuota, row.terjual, time.Now(), time.Now()})
+				}
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "event_id", "kategori_id", "venue_area_id", "harga", "kuota", "terjual", "created_at", "updated_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "events"`) {
+		if !c.state.eventExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		evID := c.state.eventID
+		if evID == 0 {
+			evID = 7
+		}
+		var orgVal driver.Value
+		if c.state.eventOrgID != nil {
+			orgVal = *c.state.eventOrgID
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "nama_konser", "status", "penjualan_dibuka", "organizer_id", "category_id", "created_at", "updated_at"},
+			rows: [][]driver.Value{{evID, "Konser Offline FastTix", "ongoing", true, orgVal, int64(1), time.Now(), time.Now()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "organizer_members"`) {
+		if !c.state.memberExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		orgID := int64(5)
+		if c.state.eventOrgID != nil {
+			orgID = *c.state.eventOrgID
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "organizer_id", "user_id", "role", "status"},
+			rows: [][]driver.Value{{int64(1), orgID, int64(50), c.state.memberRole, c.state.memberStatus}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "organizers"`) {
+		orgID := int64(5)
+		if c.state.eventOrgID != nil {
+			orgID = *c.state.eventOrgID
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "nama_organizer", "status"},
+			rows: [][]driver.Value{{orgID, "FastTix Organizer", c.state.orgStatus}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "payments"`) {
+		if strings.Contains(qLower, "for update") {
+			c.state.paymentsForUpdate = true
+		}
+		if !c.state.paymentExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		pid := c.state.paymentID
+		if pid == 0 {
+			pid = 301
+		}
+		oid := c.state.orderID
+		if oid == 0 {
+			oid = 2
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "order_id", "metode_pembayaran", "jumlah_bayar", "status", "created_at", "updated_at"},
+			rows: [][]driver.Value{{pid, oid, c.state.paymentMethod, int64(210000), c.state.paymentStatus, time.Now(), time.Now()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "tickets"`) && strings.Contains(qLower, "count(") {
+		return &stubGenericRows{
+			cols: []string{"count"},
+			rows: [][]driver.Value{{c.state.existingTicketCount}},
+		}, nil
+	}
+	if strings.Contains(qLower, `insert into "tickets"`) {
+		if c.state.insertTicketsErr != nil {
+			return nil, c.state.insertTicketsErr
+		}
+		startCol := strings.Index(qLower, `insert into "tickets" (`)
+		endCol := strings.Index(qLower, `) values`)
+		if startCol >= 0 && endCol > startCol {
+			rawCols := qLower[startCol+len(`insert into "tickets" (`) : endCol]
+			colParts := strings.Split(rawCols, ",")
+			cols := make([]string, len(colParts))
+			for i, col := range colParts {
+				cols[i] = strings.Trim(strings.TrimSpace(col), `"`)
+			}
+			numCols := len(cols)
+			if numCols > 0 && len(args)%numCols == 0 {
+				numRows := len(args) / numCols
+				retRows := make([][]driver.Value, 0, numRows)
+				for r := 0; r < numRows; r++ {
+					var rec stubInsertedTicket
+					for colIdx, colName := range cols {
+						val := args[r*numCols+colIdx].Value
+						switch colName {
+						case "order_item_id":
+							if v, ok := val.(int64); ok {
+								rec.orderItemID = v
+							}
+						case "kode_tiket":
+							if v, ok := val.(string); ok {
+								rec.kodeTiket = v
+							}
+						case "qr_token":
+							if v, ok := val.(string); ok {
+								rec.qrToken = v
+							}
+						case "status":
+							if v, ok := val.(string); ok {
+								rec.status = v
+							}
+						case "issued_at":
+							if val != nil {
+								rec.issuedAtSet = true
+							}
+						}
+					}
+					c.state.insertedTickets = append(c.state.insertedTickets, rec)
+					retRows = append(retRows, []driver.Value{int64(900 + r)})
+				}
+				return &stubGenericRows{cols: []string{"id"}, rows: retRows}, nil
+			}
+		}
+		return &stubGenericRows{cols: []string{"id"}, rows: [][]driver.Value{{int64(900)}}}, nil
+	}
+	return &stubGenericRows{cols: []string{"id"}}, nil
+}
+
+func setupStubConfirmPaymentDB(t *testing.T, state *stubConfirmPaymentDBState) {
+	t.Helper()
+	driverName := fmt.Sprintf("stub_confirm_payment_pg_%d", stubConfirmPaymentDriverCounter.Add(1))
+	sql.Register(driverName, &stubConfirmPaymentDriver{state: state})
+	sqlDB, err := sql.Open(driverName, "dsn")
+	if err != nil {
+		t.Fatalf("failed opening stub sql DB: %v", err)
+	}
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("failed opening stub gorm DB: %v", err)
+	}
+	config.DB = gormDB
+	t.Cleanup(func() { _ = sqlDB.Close() })
+}
+
+func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	orgID := int64(5)
+	newActorApp := func(userID int, role string) *fiber.App {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", userID)
+			c.Locals("userRole", role)
+			return c.Next()
+		})
+		app.Post("/api/organizer/orders/:id/confirm-payment", ConfirmOfflineOrderPayment)
+		return app
+	}
+
+	baseState := func() *stubConfirmPaymentDBState {
+		return &stubConfirmPaymentDBState{
+			orderExists:   true,
+			orderID:       2,
+			orderStatus:   "pending",
+			salesChannel:  "offline",
+			paymentExists: true,
+			paymentID:     301,
+			paymentStatus: "pending",
+			paymentMethod: "cash",
+			orderItems: []stubConfirmOrderItemRow{
+				{id: 11, orderID: 2, eventTicketID: 7, quantity: 2},
+				{id: 12, orderID: 2, eventTicketID: 9, quantity: 3},
+			},
+			ticketsMap: map[int64]stubOrderTicketRow{
+				7: {id: 7, eventID: 7, kategoriID: 1, venueAreaID: 4, harga: 100000, kuota: 10, terjual: 2},
+				9: {id: 9, eventID: 7, kategoriID: 1, venueAreaID: 5, harga: 150000, kuota: 10, terjual: 3},
+			},
+			eventExists:  true,
+			eventID:      7,
+			eventOrgID:   &orgID,
+			memberExists: true,
+			memberRole:   "ticketing",
+			memberStatus: "active",
+			orgStatus:    "active",
+		}
+	}
+
+	t.Run("authorization roles and ownership", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			actorRole    string
+			mutate       func(s *stubConfirmPaymentDBState)
+			expectedCode int
+		}{
+			{
+				name:         "finance organizer role rejected 403",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberRole = "finance" },
+				expectedCode: fiber.StatusForbidden,
+			},
+			{
+				name:         "inactive membership rejected 403",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberStatus = "inactive" },
+				expectedCode: fiber.StatusForbidden,
+			},
+			{
+				name:         "suspended organizer rejected 403",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.orgStatus = "suspended" },
+				expectedCode: fiber.StatusForbidden,
+			},
+			{
+				name:         "non-member organizer rejected 403",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberExists = false },
+				expectedCode: fiber.StatusForbidden,
+			},
+			{
+				name:         "event without organizer rejected 403 for organizer",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.eventOrgID = nil },
+				expectedCode: fiber.StatusForbidden,
+			},
+			{
+				name:         "owner role allowed 200",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberRole = "owner" },
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "admin role in organizer allowed 200",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberRole = "admin" },
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "event_manager role allowed 200",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberRole = "event_manager" },
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "ticketing role allowed 200",
+				actorRole:    "organizer",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberRole = "ticketing" },
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "global admin allowed 200",
+				actorRole:    "admin",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberExists = false },
+				expectedCode: fiber.StatusOK,
+			},
+			{
+				name:         "global superadmin allowed 200",
+				actorRole:    "superadmin",
+				mutate:       func(s *stubConfirmPaymentDBState) { s.memberExists = false },
+				expectedCode: fiber.StatusOK,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := baseState()
+				tc.mutate(st)
+				setupStubConfirmPaymentDB(t, st)
+
+				app := newActorApp(50, tc.actorRole)
+				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", nil)
+				resp, _ := app.Test(req)
+				if resp.StatusCode != tc.expectedCode {
+					b, _ := io.ReadAll(resp.Body)
+					t.Fatalf("status = %d, expected %d, body = %s", resp.StatusCode, tc.expectedCode, string(b))
+				}
+			})
+		}
+	})
+
+	t.Run("state validation, duplicate prevention, and rollbacks", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			actorRole        string
+			mutate           func(s *stubConfirmPaymentDBState)
+			expectedCode     int
+			expectedCommit   int
+			expectedRollback int
+			expectUpdatedPay int
+			expectUpdatedOrd int
+		}{
+			{
+				name:             "order not found returns 404",
+				actorRole:        "admin",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.orderExists = false },
+				expectedCode:     fiber.StatusNotFound,
+				expectedRollback: 0,
+			},
+			{
+				name:             "online order returns 409 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.salesChannel = "online" },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "paid order returns 409 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.orderStatus = "paid" },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "cancelled order returns 409 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.orderStatus = "cancelled" },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "payment not found returns 404 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.paymentExists = false },
+				expectedCode:     fiber.StatusNotFound,
+				expectedRollback: 1,
+			},
+			{
+				name:             "already verified payment returns 409 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.paymentStatus = "verified" },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "online/qris payment method returns 409 and rolls back",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.paymentMethod = "qris" },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "empty order items returns 409",
+				actorRole:        "admin",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.orderItems = nil },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 0,
+			},
+			{
+				name:      "zero quantity order item returns 409",
+				actorRole: "admin",
+				mutate: func(s *stubConfirmPaymentDBState) {
+					s.orderItems = []stubConfirmOrderItemRow{{id: 11, orderID: 2, eventTicketID: 7, quantity: 0}}
+				},
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 0,
+			},
+			{
+				name:             "existing issued tickets returns 409 and prevents duplicate issuance",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.existingTicketCount = 2 },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "concurrent payment update race (RowsAffected 0) rolls back 409",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.paymentRowsAffected = -1 },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+			},
+			{
+				name:             "concurrent order update race (RowsAffected 0) rolls back 409",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.orderRowsAffected = -1 },
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+				expectUpdatedPay: 1,
+			},
+			{
+				name:             "ticket insert DB failure rolls back payment verified and order paid updates",
+				actorRole:        "organizer",
+				mutate:           func(s *stubConfirmPaymentDBState) { s.insertTicketsErr = errors.New("db ticket insert fail") },
+				expectedCode:     fiber.StatusInternalServerError,
+				expectedRollback: 1,
+				expectUpdatedPay: 1,
+				expectUpdatedOrd: 1,
+			},
+			{
+				name:      "ticket unique constraint conflict returns 409 and rolls back updates",
+				actorRole: "organizer",
+				mutate: func(s *stubConfirmPaymentDBState) {
+					s.insertTicketsErr = errors.New("ERROR: duplicate key value violates unique constraint (23505)")
+				},
+				expectedCode:     fiber.StatusConflict,
+				expectedRollback: 1,
+				expectUpdatedPay: 1,
+				expectUpdatedOrd: 1,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := baseState()
+				tc.mutate(st)
+				setupStubConfirmPaymentDB(t, st)
+
+				app := newActorApp(50, tc.actorRole)
+				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"catatan_admin":"Pembayaran cash diterima"}`))
+				req.Header.Set("Content-Type", "application/json")
+				resp, _ := app.Test(req)
+				bodyBytes, _ := io.ReadAll(resp.Body)
+
+				if resp.StatusCode != tc.expectedCode {
+					t.Fatalf("status = %d, expected %d, body = %s", resp.StatusCode, tc.expectedCode, string(bodyBytes))
+				}
+				if st.commitCount != tc.expectedCommit {
+					t.Errorf("commitCount = %d, expected %d", st.commitCount, tc.expectedCommit)
+				}
+				if st.rollbackCount != tc.expectedRollback {
+					t.Errorf("rollbackCount = %d, expected %d", st.rollbackCount, tc.expectedRollback)
+				}
+				if st.paymentUpdated != tc.expectUpdatedPay {
+					t.Errorf("paymentUpdated = %d, expected %d", st.paymentUpdated, tc.expectUpdatedPay)
+				}
+				if st.orderUpdated != tc.expectUpdatedOrd {
+					t.Errorf("orderUpdated = %d, expected %d", st.orderUpdated, tc.expectUpdatedOrd)
+				}
+				if len(st.insertedTickets) != 0 {
+					t.Errorf("expected 0 inserted tickets on error/rollback, got %d", len(st.insertedTickets))
+				}
+			})
+		}
+	})
+
+	t.Run("success confirms transfer payment, marks order paid, locks rows, and issues quantity tickets", func(t *testing.T) {
+		st := baseState()
+		st.paymentMethod = "transfer"
+		setupStubConfirmPaymentDB(t, st)
+
+		app := newActorApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"catatan_admin":"Transfer BCA sudah masuk cashless"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, _ := app.Test(req)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(bodyBytes))
+		}
+		if !st.ordersForUpdate || !st.paymentsForUpdate {
+			t.Errorf("expected FOR UPDATE locks on orders=%v and payments=%v", st.ordersForUpdate, st.paymentsForUpdate)
+		}
+		if st.terjualUpdated != 0 {
+			t.Errorf("terjualUpdated = %d, expected 0 (quota must not be modified on confirm)", st.terjualUpdated)
+		}
+		if st.paymentUpdated != 1 || st.orderUpdated != 1 {
+			t.Errorf("paymentUpdated=%d orderUpdated=%d, expected 1 and 1", st.paymentUpdated, st.orderUpdated)
+		}
+		if st.commitCount != 1 || st.rollbackCount != 0 {
+			t.Errorf("commit=%d rollback=%d, expected commit=1 rollback=0", st.commitCount, st.rollbackCount)
+		}
+		if !strings.Contains(st.lastPaymentNote, "Transfer BCA") {
+			t.Errorf("expected catatan_admin to be passed to payment update, got %q", st.lastPaymentNote)
+		}
+
+		var res confirmOfflinePaymentResponse
+		if err := json.Unmarshal(bodyBytes, &res); err != nil {
+			t.Fatalf("failed unmarshaling response: %v, body = %s", err, string(bodyBytes))
+		}
+		if res.Data == nil {
+			t.Fatalf("expected non-nil response data")
+		}
+		if res.Data.OrderID != 2 || res.Data.Status != "paid" || res.Data.PaymentStatus != "verified" || res.Data.TotalTiket != 5 {
+			t.Errorf("unexpected response data: %+v", res.Data)
+		}
+
+		if len(st.insertedTickets) != 5 {
+			t.Fatalf("len(insertedTickets) = %d, expected 5 (2 + 3)", len(st.insertedTickets))
+		}
+
+		uuidV4Re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+		seenCodes := make(map[string]bool)
+		seenQR := make(map[string]bool)
+		itemCounts := make(map[int64]int)
+
+		for i, tk := range st.insertedTickets {
+			if tk.status != "valid" {
+				t.Errorf("ticket[%d].status = %q, expected valid", i, tk.status)
+			}
+			if !tk.issuedAtSet {
+				t.Errorf("ticket[%d].issued_at should not be nil", i)
+			}
+			if tk.kodeTiket == "" || len(tk.kodeTiket) > 100 || seenCodes[tk.kodeTiket] {
+				t.Errorf("ticket[%d].kodeTiket invalid or duplicate: %q", i, tk.kodeTiket)
+			}
+			seenCodes[tk.kodeTiket] = true
+			if !uuidV4Re.MatchString(tk.qrToken) || seenQR[tk.qrToken] {
+				t.Errorf("ticket[%d].qrToken invalid or duplicate: %q", i, tk.qrToken)
+			}
+			seenQR[tk.qrToken] = true
+			itemCounts[tk.orderItemID]++
+		}
+		if itemCounts[11] != 2 || itemCounts[12] != 3 {
+			t.Errorf("issued counts per order_item_id = %v, expected map[11:2 12:3]", itemCounts)
+		}
+	})
+}
