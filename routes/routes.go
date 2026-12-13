@@ -134,4 +134,7 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/orders", middleware.Protected, controllers.GetMyOrders)
 	api.Get("/orders/:id", middleware.Protected, controllers.GetMyOrderByID)
 	api.Post("/orders", middleware.Protected, controllers.CreateOrder)
+
+	// Organizer Offline Order routes (Protected + AdminOrOrganizer)
+	api.Post("/organizer/orders", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateOfflineOrder)
 }

@@ -70,6 +70,7 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 		t.Errorf("OrderItem.TableName() = %q, expected order_items", (OrderItem{}).TableName())
 	}
 
+	createdBy := int64(5)
 	order := Order{
 		ID:           1,
 		KodeOrder:    "ORD-20261210-001",
@@ -80,6 +81,8 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 		AdminFee:     5000,
 		TotalHarga:   305000,
 		Status:       "pending",
+		SalesChannel: "offline",
+		CreatedBy:    &createdBy,
 		OrderItems: []OrderItem{
 			{
 				ID:            10,
@@ -101,6 +104,9 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 	if !strings.Contains(s, `"subtotal":300000`) || !strings.Contains(s, `"admin_fee":5000`) || !strings.Contains(s, `"total_harga":305000`) || !strings.Contains(s, `"harga":150000`) {
 		t.Errorf("expected integer money fields in JSON, got %s", s)
 	}
+	if !strings.Contains(s, `"sales_channel":"offline"`) || !strings.Contains(s, `"created_by":5`) {
+		t.Errorf("expected sales_channel and created_by in JSON, got %s", s)
+	}
 	if strings.Contains(s, `"user_id"`) || strings.Contains(s, `"expired_at"`) || strings.Contains(s, `"paid_at"`) {
 		t.Errorf("nullable nil fields should be omitted, got %s", s)
 	}
@@ -111,5 +117,8 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 	}
 	if decoded.Subtotal != 300000 || decoded.AdminFee != 5000 || decoded.TotalHarga != 305000 {
 		t.Errorf("unexpected decoded money fields: subtotal=%d admin_fee=%d total_harga=%d", decoded.Subtotal, decoded.AdminFee, decoded.TotalHarga)
+	}
+	if decoded.SalesChannel != "offline" || decoded.CreatedBy == nil || *decoded.CreatedBy != 5 {
+		t.Errorf("unexpected decoded offline fields: sales_channel=%q created_by=%v", decoded.SalesChannel, decoded.CreatedBy)
 	}
 }

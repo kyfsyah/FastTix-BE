@@ -99,12 +99,15 @@ type Order struct {
 	AdminFee     Rupiah     `gorm:"column:admin_fee;type:numeric;not null;default:0" json:"admin_fee"`
 	TotalHarga   Rupiah     `gorm:"column:total_harga;type:numeric;not null" json:"total_harga"`
 	Status       string     `gorm:"column:status;type:varchar(20);not null;default:'pending'" json:"status"` // pending, paid, cancelled, expired
+	SalesChannel string     `gorm:"column:sales_channel;type:varchar(20);not null;default:'online'" json:"sales_channel"`
+	CreatedBy    *int64     `gorm:"column:created_by" json:"created_by,omitempty"`
 	ExpiredAt    *time.Time `gorm:"column:expired_at;type:timestamp" json:"expired_at,omitempty"`
 	PaidAt       *time.Time `gorm:"column:paid_at;type:timestamp" json:"paid_at,omitempty"`
 	CreatedAt    time.Time  `gorm:"column:created_at;type:timestamp;default:CURRENT_TIMESTAMP" json:"created_at"`
 	UpdatedAt    time.Time  `gorm:"column:updated_at;type:timestamp;default:CURRENT_TIMESTAMP" json:"updated_at"`
 
 	User       *User       `gorm:"foreignKey:UserID;references:ID" json:"user,omitempty"`
+	Creator    *User       `gorm:"foreignKey:CreatedBy;references:ID" json:"creator,omitempty"`
 	OrderItems []OrderItem `gorm:"foreignKey:OrderID;references:ID" json:"order_items,omitempty"`
 }
 
