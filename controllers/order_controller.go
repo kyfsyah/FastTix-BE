@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,6 +22,9 @@ import (
 const (
 	orderPendingExpiryDuration = 15 * time.Minute
 	orderItemTicketNameMaxRune = 100
+	defaultOrderPage           = 1
+	defaultOrderLimit          = 20
+	maxOrderLimit              = 100
 )
 
 type createOrderItemRequest struct {
@@ -38,6 +42,12 @@ type createOrderRequest struct {
 type orderResponse struct {
 	Message string        `json:"message"`
 	Data    *models.Order `json:"data,omitempty"`
+}
+
+type orderListResponse struct {
+	Message    string         `json:"message"`
+	Data       []models.Order `json:"data"`
+	Pagination paginationMeta `json:"pagination"`
 }
 
 var (
@@ -425,5 +435,180 @@ func CreateOrder(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(orderResponse{
 		Message: "Order berhasil dibuat",
 		Data:    &createdOrder,
+	})
+}
+
+func requireCustomerOrderAuth(c *fiber.Ctx) (int64, int, string) {
+	userID, userRole := getAuthUser(c)
+	if userID <= 0 || userRole == "" {
+		return 0, fiber.StatusUnauthorized, "Unauthorized: Sesi autentikasi tidak ditemukan"
+	}
+	if userRole != "customer" {
+		return 0, fiber.StatusForbidden, "Forbidden: Hanya pengguna dengan role customer yang dapat mengakses pesanan"
+	}
+	return int64(userID), 0, ""
+}
+
+func parseOrderIDParam(c *fiber.Ctx) (int64, error) {
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("ID order tidak valid")
+	}
+	return id, nil
+}
+
+func parseOrderPagination(c *fiber.Ctx) (int, int, int, error) {
+	page := defaultOrderPage
+	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
+		parsedPage, err := strconv.Atoi(rawPage)
+		if err != nil || parsedPage <= 0 {
+			return 0, 0, 0, errors.New("Parameter page harus berupa bilangan bulat positif")
+		}
+		page = parsedPage
+	}
+
+	limit := defaultOrderLimit
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil || parsedLimit <= 0 {
+			return 0, 0, 0, errors.New("Parameter limit harus berupa bilangan bulat positif")
+		}
+		if parsedLimit > maxOrderLimit {
+			parsedLimit = maxOrderLimit
+		}
+		limit = parsedLimit
+	}
+
+	if page-1 > math.MaxInt/limit {
+		return 0, 0, 0, errors.New("Parameter page terlalu besar")
+	}
+
+	offset := (page - 1) * limit
+	return page, limit, offset, nil
+}
+
+// GetMyOrders - GET /api/orders (Protected, customer only)
+func GetMyOrders(c *fiber.Ctx) error {
+	customerID, statusCode, errMsg := requireCustomerOrderAuth(c)
+	if statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	page, limit, offset, err := parseOrderPagination(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	db := config.DB.WithContext(c.UserContext())
+
+	var total int64
+	if err := db.Model(&models.Order{}).
+		Where("user_id = ?", customerID).
+		Count(&total).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menghitung total data order",
+		})
+	}
+
+	var totalPages int64
+	if total > 0 {
+		totalPages = (total + int64(limit) - 1) / int64(limit)
+	}
+
+	if total == 0 {
+		return c.JSON(orderListResponse{
+			Message: "Data order berhasil diambil",
+			Data:    []models.Order{},
+			Pagination: paginationMeta{
+				Page:       page,
+				Limit:      limit,
+				Total:      0,
+				TotalPages: 0,
+			},
+		})
+	}
+
+	var orders []models.Order
+	if err := db.Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
+		return tx.Order("id ASC")
+	}).
+		Where("user_id = ?", customerID).
+		Order("created_at DESC, id DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&orders).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data order",
+		})
+	}
+
+	if orders == nil {
+		orders = []models.Order{}
+	}
+
+	return c.JSON(orderListResponse{
+		Message: "Data order berhasil diambil",
+		Data:    orders,
+		Pagination: paginationMeta{
+			Page:       page,
+			Limit:      limit,
+			Total:      total,
+			TotalPages: totalPages,
+		},
+	})
+}
+
+// GetMyOrderByID - GET /api/orders/:id (Protected, customer only)
+func GetMyOrderByID(c *fiber.Ctx) error {
+	customerID, statusCode, errMsg := requireCustomerOrderAuth(c)
+	if statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	orderID, err := parseOrderIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	var order models.Order
+	if err := config.DB.WithContext(c.UserContext()).
+		Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
+			return tx.Order("id ASC")
+		}).
+		Where("id = ? AND user_id = ?", orderID, customerID).
+		First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Order tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil detail order",
+		})
+	}
+
+	return c.JSON(orderResponse{
+		Message: "Detail order berhasil diambil",
+		Data:    &order,
 	})
 }

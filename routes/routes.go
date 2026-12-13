@@ -131,5 +131,7 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/uploads/singer-photo", middleware.Protected, middleware.AdminOrOrganizer, controllers.UploadSingerPhoto)
 
 	// Order routes (Protected, customer only)
+	api.Get("/orders", middleware.Protected, controllers.GetMyOrders)
+	api.Get("/orders/:id", middleware.Protected, controllers.GetMyOrderByID)
 	api.Post("/orders", middleware.Protected, controllers.CreateOrder)
 }
