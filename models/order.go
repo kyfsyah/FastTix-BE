@@ -108,6 +108,7 @@ type Order struct {
 
 	User       *User       `gorm:"foreignKey:UserID;references:ID" json:"user,omitempty"`
 	Creator    *User       `gorm:"foreignKey:CreatedBy;references:ID" json:"creator,omitempty"`
+	Payment    *Payment    `gorm:"foreignKey:OrderID;references:ID" json:"payment,omitempty"`
 	OrderItems []OrderItem `gorm:"foreignKey:OrderID;references:ID" json:"order_items,omitempty"`
 }
 
@@ -127,6 +128,7 @@ type OrderItem struct {
 
 	Order       *Order       `gorm:"foreignKey:OrderID;references:ID" json:"order,omitempty"`
 	EventTicket *EventTicket `gorm:"foreignKey:EventTicketID;references:ID" json:"event_ticket,omitempty"`
+	Tickets     []Ticket     `gorm:"foreignKey:OrderItemID;references:ID" json:"tickets,omitempty"`
 }
 
 func (OrderItem) TableName() string {

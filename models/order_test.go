@@ -121,4 +121,19 @@ func TestOrderAndOrderItem_TableNamesAndJSON(t *testing.T) {
 	if decoded.SalesChannel != "offline" || decoded.CreatedBy == nil || *decoded.CreatedBy != 5 {
 		t.Errorf("unexpected decoded offline fields: sales_channel=%q created_by=%v", decoded.SalesChannel, decoded.CreatedBy)
 	}
+	if strings.Contains(s, `"payment"`) || strings.Contains(s, `"tickets"`) {
+		t.Errorf("nil/empty payment and tickets should be omitted, got %s", s)
+	}
+
+	order.Payment = &Payment{ID: 7, OrderID: 1, MetodePembayaran: "cash", JumlahBayar: 305000, Status: "verified"}
+	order.OrderItems[0].Tickets = []Ticket{{ID: 99, OrderItemID: 10, KodeTiket: "TIX-20261214-ABCD1234", QRToken: "550e8400-e29b-41d4-a716-446655440000", Status: "valid"}}
+
+	rawWithRels, err := json.Marshal(order)
+	if err != nil {
+		t.Fatalf("json.Marshal with relations error: %v", err)
+	}
+	sWithRels := string(rawWithRels)
+	if !strings.Contains(sWithRels, `"payment":{`) || !strings.Contains(sWithRels, `"tickets":[{`) {
+		t.Errorf("expected payment and tickets relations in JSON, got %s", sWithRels)
+	}
 }

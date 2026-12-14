@@ -44,10 +44,87 @@ type orderResponse struct {
 	Data    *models.Order `json:"data,omitempty"`
 }
 
-type orderListResponse struct {
-	Message    string         `json:"message"`
-	Data       []models.Order `json:"data"`
-	Pagination paginationMeta `json:"pagination"`
+type customerOrderEventDTO struct {
+	ID             int        `json:"id"`
+	NamaKonser     string     `json:"nama_konser"`
+	Foto           *string    `json:"foto,omitempty"`
+	TanggalMulai   time.Time  `json:"tanggal_mulai"`
+	TanggalSelesai *time.Time `json:"tanggal_selesai,omitempty"`
+	NamaVenue      string     `json:"nama_venue,omitempty"`
+}
+
+type customerOrderVenueDTO struct {
+	ID   int64  `json:"id"`
+	Nama string `json:"nama"`
+	Kota string `json:"kota,omitempty"`
+}
+
+type customerOrderPaymentDTO struct {
+	Status            string        `json:"status"`
+	MetodePembayaran  string        `json:"metode_pembayaran"`
+	JumlahBayar       models.Rupiah `json:"jumlah_bayar"`
+	PaymentType       *string       `json:"payment_type,omitempty"`
+	TransactionStatus *string       `json:"transaction_status,omitempty"`
+	SettlementTime    *time.Time    `json:"settlement_time,omitempty"`
+	VerifiedAt        *time.Time    `json:"verified_at,omitempty"`
+}
+
+type customerOrderItemDTO struct {
+	ID            int64         `json:"id"`
+	EventTicketID int64         `json:"event_ticket_id"`
+	NamaTiket     string        `json:"nama_tiket"`
+	Harga         models.Rupiah `json:"harga"`
+	Quantity      int           `json:"quantity"`
+	Subtotal      models.Rupiah `json:"subtotal"`
+}
+
+type customerOrderTicketDTO struct {
+	ID          int64      `json:"id"`
+	OrderItemID int64      `json:"order_item_id"`
+	KodeTiket   string     `json:"kode_tiket"`
+	QRToken     string     `json:"qr_token"`
+	Status      string     `json:"status"`
+	IssuedAt    *time.Time `json:"issued_at,omitempty"`
+	UsedAt      *time.Time `json:"used_at,omitempty"`
+	NamaTiket   string     `json:"nama_tiket"`
+}
+
+type customerOrderSummaryDTO struct {
+	ID            int64                    `json:"id"`
+	KodeOrder     string                   `json:"kode_order"`
+	NamaPemesan   string                   `json:"nama_pemesan"`
+	EmailPemesan  string                   `json:"email_pemesan"`
+	NoHP          string                   `json:"no_hp"`
+	Subtotal      models.Rupiah            `json:"subtotal"`
+	AdminFee      models.Rupiah            `json:"admin_fee"`
+	TotalHarga    models.Rupiah            `json:"total_harga"`
+	Status        string                   `json:"status"`
+	SalesChannel  string                   `json:"sales_channel"`
+	PaymentStatus string                   `json:"payment_status"`
+	ExpiredAt     *time.Time               `json:"expired_at"`
+	PaidAt        *time.Time               `json:"paid_at,omitempty"`
+	CreatedAt     time.Time                `json:"created_at"`
+	UpdatedAt     time.Time                `json:"updated_at"`
+	Event         *customerOrderEventDTO   `json:"event,omitempty"`
+	Venue         *customerOrderVenueDTO   `json:"venue,omitempty"`
+	Payment       *customerOrderPaymentDTO `json:"payment,omitempty"`
+	OrderItems    []customerOrderItemDTO   `json:"order_items"`
+}
+
+type customerOrderDetailDTO struct {
+	customerOrderSummaryDTO
+	Tickets []customerOrderTicketDTO `json:"tickets"`
+}
+
+type customerOrderListResponse struct {
+	Message    string                    `json:"message"`
+	Data       []customerOrderSummaryDTO `json:"data"`
+	Pagination paginationMeta            `json:"pagination"`
+}
+
+type customerOrderDetailResponse struct {
+	Message string                  `json:"message"`
+	Data    *customerOrderDetailDTO `json:"data,omitempty"`
 }
 
 var (
@@ -487,6 +564,117 @@ func parseOrderPagination(c *fiber.Ctx) (int, int, int, error) {
 	return page, limit, offset, nil
 }
 
+func preloadCustomerOrderRelations(db *gorm.DB) *gorm.DB {
+	return db.
+		Preload("Payment", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, order_id, metode_pembayaran, jumlah_bayar, status, payment_type, transaction_status, settlement_time, verified_at")
+		}).
+		Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
+			return tx.Order("id ASC")
+		}).
+		Preload("OrderItems.EventTicket", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, event_id, kategori_id, venue_area_id, harga")
+		}).
+		Preload("OrderItems.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
+		}).
+		Preload("OrderItems.EventTicket.Event.Venue", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, nama, kota")
+		})
+}
+
+func extractEventAndVenueFromOrderItems(items []models.OrderItem) (*customerOrderEventDTO, *customerOrderVenueDTO) {
+	for _, item := range items {
+		if item.EventTicket == nil || item.EventTicket.Event == nil {
+			continue
+		}
+		ev := item.EventTicket.Event
+		eventDTO := &customerOrderEventDTO{
+			ID:             ev.ID,
+			NamaKonser:     ev.NamaKonser,
+			Foto:           ev.Foto,
+			TanggalMulai:   ev.TanggalMulai,
+			TanggalSelesai: ev.TanggalSelesai,
+		}
+		var venueDTO *customerOrderVenueDTO
+		if ev.Venue != nil {
+			eventDTO.NamaVenue = ev.Venue.Nama
+			venueDTO = &customerOrderVenueDTO{
+				ID:   ev.Venue.ID,
+				Nama: ev.Venue.Nama,
+				Kota: ev.Venue.Kota,
+			}
+		}
+		return eventDTO, venueDTO
+	}
+	return nil, nil
+}
+
+func buildCustomerOrderSummaryDTO(order models.Order) customerOrderSummaryDTO {
+	salesChannel := strings.TrimSpace(order.SalesChannel)
+	if salesChannel == "" {
+		salesChannel = "online"
+	}
+
+	paymentStatus := strings.ToLower(strings.TrimSpace(order.Status))
+	if order.Payment != nil && strings.TrimSpace(order.Payment.Status) != "" {
+		paymentStatus = strings.ToLower(strings.TrimSpace(order.Payment.Status))
+	} else if paymentStatus == "paid" {
+		paymentStatus = "verified"
+	} else if paymentStatus == "" {
+		paymentStatus = "pending"
+	}
+
+	var paymentDTO *customerOrderPaymentDTO
+	if order.Payment != nil {
+		paymentDTO = &customerOrderPaymentDTO{
+			Status:            order.Payment.Status,
+			MetodePembayaran:  order.Payment.MetodePembayaran,
+			JumlahBayar:       order.Payment.JumlahBayar,
+			PaymentType:       order.Payment.PaymentType,
+			TransactionStatus: order.Payment.TransactionStatus,
+			SettlementTime:    order.Payment.SettlementTime,
+			VerifiedAt:        order.Payment.VerifiedAt,
+		}
+	}
+
+	itemDTOs := make([]customerOrderItemDTO, 0, len(order.OrderItems))
+	for _, item := range order.OrderItems {
+		itemDTOs = append(itemDTOs, customerOrderItemDTO{
+			ID:            item.ID,
+			EventTicketID: item.EventTicketID,
+			NamaTiket:     item.NamaTiket,
+			Harga:         item.Harga,
+			Quantity:      item.Quantity,
+			Subtotal:      item.Subtotal,
+		})
+	}
+
+	eventDTO, venueDTO := extractEventAndVenueFromOrderItems(order.OrderItems)
+
+	return customerOrderSummaryDTO{
+		ID:            order.ID,
+		KodeOrder:     order.KodeOrder,
+		NamaPemesan:   order.NamaPemesan,
+		EmailPemesan:  order.EmailPemesan,
+		NoHP:          order.NoHP,
+		Subtotal:      order.Subtotal,
+		AdminFee:      order.AdminFee,
+		TotalHarga:    order.TotalHarga,
+		Status:        order.Status,
+		SalesChannel:  salesChannel,
+		PaymentStatus: paymentStatus,
+		ExpiredAt:     order.ExpiredAt,
+		PaidAt:        order.PaidAt,
+		CreatedAt:     order.CreatedAt,
+		UpdatedAt:     order.UpdatedAt,
+		Event:         eventDTO,
+		Venue:         venueDTO,
+		Payment:       paymentDTO,
+		OrderItems:    itemDTOs,
+	}
+}
+
 // GetMyOrders - GET /api/orders (Protected, customer only)
 func GetMyOrders(c *fiber.Ctx) error {
 	customerID, statusCode, errMsg := requireCustomerOrderAuth(c)
@@ -526,9 +714,9 @@ func GetMyOrders(c *fiber.Ctx) error {
 	}
 
 	if total == 0 {
-		return c.JSON(orderListResponse{
+		return c.JSON(customerOrderListResponse{
 			Message: "Data order berhasil diambil",
-			Data:    []models.Order{},
+			Data:    []customerOrderSummaryDTO{},
 			Pagination: paginationMeta{
 				Page:       page,
 				Limit:      limit,
@@ -539,9 +727,7 @@ func GetMyOrders(c *fiber.Ctx) error {
 	}
 
 	var orders []models.Order
-	if err := db.Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
-		return tx.Order("id ASC")
-	}).
+	if err := preloadCustomerOrderRelations(db).
 		Where("user_id = ?", customerID).
 		Order("created_at DESC, id DESC").
 		Limit(limit).
@@ -552,13 +738,14 @@ func GetMyOrders(c *fiber.Ctx) error {
 		})
 	}
 
-	if orders == nil {
-		orders = []models.Order{}
+	result := make([]customerOrderSummaryDTO, 0, len(orders))
+	for _, ord := range orders {
+		result = append(result, buildCustomerOrderSummaryDTO(ord))
 	}
 
-	return c.JSON(orderListResponse{
+	return c.JSON(customerOrderListResponse{
 		Message: "Data order berhasil diambil",
-		Data:    orders,
+		Data:    result,
 		Pagination: paginationMeta{
 			Page:       page,
 			Limit:      limit,
@@ -590,11 +777,10 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 		})
 	}
 
+	db := config.DB.WithContext(c.UserContext())
+
 	var order models.Order
-	if err := config.DB.WithContext(c.UserContext()).
-		Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
-			return tx.Order("id ASC")
-		}).
+	if err := preloadCustomerOrderRelations(db).
 		Where("id = ? AND user_id = ?", orderID, customerID).
 		First(&order).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -607,8 +793,46 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 		})
 	}
 
-	return c.JSON(orderResponse{
+	ticketDTOs := []customerOrderTicketDTO{}
+	if strings.EqualFold(strings.TrimSpace(order.Status), "paid") && len(order.OrderItems) > 0 {
+		itemNamesByID := make(map[int64]string, len(order.OrderItems))
+		itemIDs := make([]int64, 0, len(order.OrderItems))
+		for _, item := range order.OrderItems {
+			itemIDs = append(itemIDs, item.ID)
+			itemNamesByID[item.ID] = item.NamaTiket
+		}
+
+		var tickets []models.Ticket
+		if err := db.Where("order_item_id IN ?", itemIDs).
+			Order("id ASC").
+			Find(&tickets).Error; err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal mengambil data tiket order",
+			})
+		}
+
+		ticketDTOs = make([]customerOrderTicketDTO, 0, len(tickets))
+		for _, tk := range tickets {
+			ticketDTOs = append(ticketDTOs, customerOrderTicketDTO{
+				ID:          tk.ID,
+				OrderItemID: tk.OrderItemID,
+				KodeTiket:   tk.KodeTiket,
+				QRToken:     tk.QRToken,
+				Status:      tk.Status,
+				IssuedAt:    tk.IssuedAt,
+				UsedAt:      tk.UsedAt,
+				NamaTiket:   itemNamesByID[tk.OrderItemID],
+			})
+		}
+	}
+
+	detail := customerOrderDetailDTO{
+		customerOrderSummaryDTO: buildCustomerOrderSummaryDTO(order),
+		Tickets:                 ticketDTOs,
+	}
+
+	return c.JSON(customerOrderDetailResponse{
 		Message: "Detail order berhasil diambil",
-		Data:    &order,
+		Data:    &detail,
 	})
 }
