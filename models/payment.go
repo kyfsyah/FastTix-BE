@@ -11,7 +11,7 @@ type Payment struct {
 	Status                string     `gorm:"column:status;type:varchar(20);not null;default:'pending'" json:"status"` // pending, verified, rejected
 	VerifiedBy            *int64     `gorm:"column:verified_by" json:"verified_by,omitempty"`
 	VerifiedAt            *time.Time `gorm:"column:verified_at;type:timestamp" json:"verified_at,omitempty"`
-	CatatanAdmin          *string    `gorm:"column:catatan_admin;type:text" json:"catatan_admin,omitempty"`
+	Notes                 *string    `gorm:"column:notes;type:text" json:"notes,omitempty"`
 	MidtransOrderID       *string    `gorm:"column:midtrans_order_id;type:varchar(100);uniqueIndex:payments_midtrans_order_id_key" json:"midtrans_order_id,omitempty"`
 	MidtransTransactionID *string    `gorm:"column:midtrans_transaction_id;type:varchar(100)" json:"midtrans_transaction_id,omitempty"`
 	PaymentType           *string    `gorm:"column:payment_type;type:varchar(50)" json:"payment_type,omitempty"`

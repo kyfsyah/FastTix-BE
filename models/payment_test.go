@@ -14,7 +14,7 @@ func TestPayment_TableNameAndJSON(t *testing.T) {
 
 	now := time.Now().UTC()
 	verifierID := int64(2)
-	catatan := "Pembayaran tunai diterima di loket"
+	notes := "Pembayaran tunai diterima di loket"
 	midtransOrderID := "FTX-20261213-ABCD1234"
 	paymentType := "qris"
 	trxStatus := "settlement"
@@ -27,7 +27,7 @@ func TestPayment_TableNameAndJSON(t *testing.T) {
 		Status:            "pending",
 		VerifiedBy:        &verifierID,
 		VerifiedAt:        &now,
-		CatatanAdmin:      &catatan,
+		Notes:             &notes,
 		MidtransOrderID:   &midtransOrderID,
 		PaymentType:       &paymentType,
 		TransactionStatus: &trxStatus,
@@ -39,8 +39,11 @@ func TestPayment_TableNameAndJSON(t *testing.T) {
 		t.Fatalf("json.Marshal error: %v", err)
 	}
 	s := string(raw)
-	if !strings.Contains(s, `"jumlah_bayar":315000`) || !strings.Contains(s, `"metode_pembayaran":"cash"`) {
-		t.Errorf("expected integer jumlah_bayar and metode_pembayaran in JSON, got %s", s)
+	if !strings.Contains(s, `"jumlah_bayar":315000`) || !strings.Contains(s, `"metode_pembayaran":"cash"`) || !strings.Contains(s, `"notes":"Pembayaran tunai diterima di loket"`) {
+		t.Errorf("expected integer jumlah_bayar, metode_pembayaran, and notes in JSON, got %s", s)
+	}
+	if strings.Contains(s, `"catatan_admin"`) {
+		t.Errorf("legacy field catatan_admin must not appear in JSON, got %s", s)
 	}
 	if strings.Contains(s, `"bukti_pembayaran"`) || strings.Contains(s, `"midtrans_transaction_id"`) {
 		t.Errorf("nil optional fields should be omitted, got %s", s)
@@ -50,7 +53,7 @@ func TestPayment_TableNameAndJSON(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal error: %v", err)
 	}
-	if decoded.JumlahBayar != 315000 || decoded.MetodePembayaran != "cash" || decoded.VerifiedBy == nil || *decoded.VerifiedBy != 2 {
+	if decoded.JumlahBayar != 315000 || decoded.MetodePembayaran != "cash" || decoded.VerifiedBy == nil || *decoded.VerifiedBy != 2 || decoded.Notes == nil || *decoded.Notes != notes {
 		t.Errorf("unexpected decoded payment: %+v", decoded)
 	}
 }

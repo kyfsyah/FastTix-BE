@@ -609,7 +609,7 @@ func TestCreateOfflineOrder_WithStubDB(t *testing.T) {
 		if res.Payment.Status != "pending" {
 			t.Errorf("Payment.Status = %q, expected pending", res.Payment.Status)
 		}
-		if res.Payment.BuktiPembayaran != nil || res.Payment.VerifiedBy != nil || res.Payment.VerifiedAt != nil || res.Payment.CatatanAdmin != nil ||
+		if res.Payment.BuktiPembayaran != nil || res.Payment.VerifiedBy != nil || res.Payment.VerifiedAt != nil || res.Payment.Notes != nil ||
 			res.Payment.MidtransOrderID != nil || res.Payment.MidtransTransactionID != nil || res.Payment.PaymentType != nil || res.Payment.TransactionStatus != nil || res.Payment.SettlementTime != nil {
 			t.Errorf("expected payment proof, verifier, and Midtrans fields to be nil, got %+v", res.Payment)
 		}
@@ -700,8 +700,9 @@ func TestConfirmOfflineOrderPayment_AuthorizationAndValidation(t *testing.T) {
 			{"negative id", "/api/organizer/orders/-5/confirm-payment", `{}`, fiber.StatusBadRequest},
 			{"malformed JSON body", "/api/organizer/orders/2/confirm-payment", `{bad`, fiber.StatusBadRequest},
 			{"empty body allowed", "/api/organizer/orders/2/confirm-payment", ``, fiber.StatusInternalServerError},
-			{"empty catatan_admin allowed", "/api/organizer/orders/2/confirm-payment", `{"catatan_admin":"   "}`, fiber.StatusInternalServerError},
-			{"valid catatan_admin reaches DB guard", "/api/organizer/orders/2/confirm-payment", `{"catatan_admin":"Pembayaran cash diterima"}`, fiber.StatusInternalServerError},
+			{"null notes allowed", "/api/organizer/orders/2/confirm-payment", `{"notes":null}`, fiber.StatusInternalServerError},
+			{"empty notes allowed", "/api/organizer/orders/2/confirm-payment", `{"notes":"   "}`, fiber.StatusInternalServerError},
+			{"valid notes reaches DB guard", "/api/organizer/orders/2/confirm-payment", `{"notes":"Pembayaran cash sudah diterima"}`, fiber.StatusInternalServerError},
 		}
 
 		for _, tc := range cases {
@@ -767,15 +768,18 @@ type stubConfirmPaymentDBState struct {
 	updatePaymentErr    error
 	updateOrderErr      error
 
-	commitCount       int
-	rollbackCount     int
-	paymentUpdated    int
-	orderUpdated      int
-	terjualUpdated    int
-	ordersForUpdate   bool
-	paymentsForUpdate bool
-	lastPaymentNote   string
-	insertedTickets   []stubInsertedTicket
+	commitCount              int
+	rollbackCount            int
+	paymentUpdated           int
+	orderUpdated             int
+	terjualUpdated           int
+	ordersForUpdate          bool
+	paymentsForUpdate        bool
+	lastPaymentUpdateQuery   string
+	paymentUpdateHasNotesCol bool
+	paymentUpdateHasOldCol   bool
+	lastPaymentNotes         *string
+	insertedTickets          []stubInsertedTicket
 }
 
 var stubConfirmPaymentDriverCounter atomic.Int64
@@ -824,9 +828,32 @@ func (c *stubConfirmPaymentConn) ExecContext(_ context.Context, query string, ar
 		if c.state.updatePaymentErr != nil {
 			return nil, c.state.updatePaymentErr
 		}
-		for _, a := range args {
-			if s, ok := a.Value.(string); ok && strings.Contains(s, "cash") {
-				c.state.lastPaymentNote = s
+		c.state.lastPaymentUpdateQuery = query
+		c.state.paymentUpdateHasNotesCol = false
+		c.state.paymentUpdateHasOldCol = false
+		c.state.lastPaymentNotes = nil
+		setIdx := strings.Index(qLower, " set ")
+		whereIdx := strings.Index(qLower, " where ")
+		if setIdx >= 0 && whereIdx > setIdx {
+			setClause := qLower[setIdx+len(" set ") : whereIdx]
+			assignments := strings.Split(setClause, ",")
+			for idx, assign := range assignments {
+				parts := strings.SplitN(strings.TrimSpace(assign), "=", 2)
+				if len(parts) == 2 {
+					colName := strings.Trim(strings.TrimSpace(parts[0]), `"`)
+					if colName == "catatan_admin" {
+						c.state.paymentUpdateHasOldCol = true
+					}
+					if colName == "notes" && idx < len(args) {
+						c.state.paymentUpdateHasNotesCol = true
+						if args[idx].Value != nil {
+							if s, ok := args[idx].Value.(string); ok {
+								valCopy := s
+								c.state.lastPaymentNotes = &valCopy
+							}
+						}
+					}
+				}
 			}
 		}
 		if c.state.paymentRowsAffected < 0 {
@@ -1312,7 +1339,7 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 				setupStubConfirmPaymentDB(t, st)
 
 				app := newActorApp(50, tc.actorRole)
-				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"catatan_admin":"Pembayaran cash diterima"}`))
+				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"notes":"Pembayaran cash diterima"}`))
 				req.Header.Set("Content-Type", "application/json")
 				resp, _ := app.Test(req)
 				bodyBytes, _ := io.ReadAll(resp.Body)
@@ -1345,7 +1372,7 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 		setupStubConfirmPaymentDB(t, st)
 
 		app := newActorApp(50, "organizer")
-		req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"catatan_admin":"Transfer BCA sudah masuk cashless"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"notes":"Pembayaran cash sudah diterima"}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp, _ := app.Test(req)
 		bodyBytes, _ := io.ReadAll(resp.Body)
@@ -1365,8 +1392,12 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 		if st.commitCount != 1 || st.rollbackCount != 0 {
 			t.Errorf("commit=%d rollback=%d, expected commit=1 rollback=0", st.commitCount, st.rollbackCount)
 		}
-		if !strings.Contains(st.lastPaymentNote, "Transfer BCA") {
-			t.Errorf("expected catatan_admin to be passed to payment update, got %q", st.lastPaymentNote)
+		if st.paymentUpdateHasOldCol {
+			t.Errorf("legacy column catatan_admin must not be used in SQL update (%q)", st.lastPaymentUpdateQuery)
+		}
+		if !st.paymentUpdateHasNotesCol || st.lastPaymentNotes == nil || *st.lastPaymentNotes != "Pembayaran cash sudah diterima" {
+			t.Errorf("expected notes='Pembayaran cash sudah diterima' in SQL update (%q), got hasCol=%v val=%v",
+				st.lastPaymentUpdateQuery, st.paymentUpdateHasNotesCol, st.lastPaymentNotes)
 		}
 
 		var res confirmOfflinePaymentResponse
@@ -1408,6 +1439,110 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 		}
 		if itemCounts[11] != 2 || itemCounts[12] != 3 {
 			t.Errorf("issued counts per order_item_id = %v, expected map[11:2 12:3]", itemCounts)
+		}
+	})
+
+	t.Run("notes handling variations (filled, omitted, null, empty, whitespace-trimmed, legacy fields ignored)", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			body            string
+			contentType     string
+			expectHasCol    bool
+			expectSavedNote string
+		}{
+			{
+				name:            "notes terisi tersimpan ke kolom notes",
+				body:            `{"notes":"Pembayaran cash sudah diterima"}`,
+				contentType:     "application/json",
+				expectHasCol:    true,
+				expectSavedNote: "Pembayaran cash sudah diterima",
+			},
+			{
+				name:         "request tanpa body tetap berhasil dan notes tetap NULL",
+				body:         ``,
+				contentType:  "",
+				expectHasCol: false,
+			},
+			{
+				name:         "request JSON tanpa field notes tetap berhasil dan notes tetap NULL",
+				body:         `{}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+			{
+				name:         "notes null tetap berhasil dan tidak menyimpan string kosong",
+				body:         `{"notes":null}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+			{
+				name:         "notes string kosong tidak menyimpan string kosong dan tetap NULL",
+				body:         `{"notes":""}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+			{
+				name:         "notes hanya whitespace tidak menyimpan string kosong dan tetap NULL",
+				body:         `{"notes":"   \t\n  "}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+			{
+				name:            "notes dengan spasi awal dan akhir di-trim sebelum disimpan",
+				body:            `{"notes":"   Lunas tunai di loket 2   "}`,
+				contentType:     "application/json",
+				expectHasCol:    true,
+				expectSavedNote: "Lunas tunai di loket 2",
+			},
+			{
+				name:         "field lama catatan_admin tidak digunakan dan diabaikan",
+				body:         `{"catatan_admin":"Pembayaran cash sudah diterima"}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+			{
+				name:         "field catatan tidak digunakan dan diabaikan",
+				body:         `{"catatan":"Pembayaran cash sudah diterima"}`,
+				contentType:  "application/json",
+				expectHasCol: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := baseState()
+				setupStubConfirmPaymentDB(t, st)
+
+				app := newActorApp(50, "organizer")
+				var reader io.Reader
+				if tc.body != "" {
+					reader = strings.NewReader(tc.body)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", reader)
+				if tc.contentType != "" {
+					req.Header.Set("Content-Type", tc.contentType)
+				}
+				resp, _ := app.Test(req)
+				bodyBytes, _ := io.ReadAll(resp.Body)
+
+				if resp.StatusCode != fiber.StatusOK {
+					t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(bodyBytes))
+				}
+				if st.paymentUpdateHasOldCol {
+					t.Errorf("legacy column catatan_admin must never appear in SQL update (%q)", st.lastPaymentUpdateQuery)
+				}
+				if st.paymentUpdateHasNotesCol != tc.expectHasCol {
+					t.Errorf("paymentUpdateHasNotesCol = %v, expected %v (query=%q)",
+						st.paymentUpdateHasNotesCol, tc.expectHasCol, st.lastPaymentUpdateQuery)
+				}
+				if tc.expectHasCol {
+					if st.lastPaymentNotes == nil || *st.lastPaymentNotes != tc.expectSavedNote {
+						t.Errorf("lastPaymentNotes = %v, expected %q", st.lastPaymentNotes, tc.expectSavedNote)
+					}
+				} else if st.lastPaymentNotes != nil {
+					t.Errorf("expected lastPaymentNotes to be nil, got %q", *st.lastPaymentNotes)
+				}
+			})
 		}
 	})
 }

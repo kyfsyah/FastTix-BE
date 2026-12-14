@@ -35,7 +35,7 @@ type offlineOrderResponse struct {
 }
 
 type confirmOfflinePaymentRequest struct {
-	CatatanAdmin *string `json:"catatan_admin"`
+	Notes *string `json:"notes" form:"notes"`
 }
 
 type confirmOfflinePaymentData struct {
@@ -448,7 +448,7 @@ func generateUUIDv4() (string, error) {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func parseConfirmOfflinePaymentNote(c *fiber.Ctx) (*string, error) {
+func parseConfirmOfflinePaymentNotes(c *fiber.Ctx) (*string, error) {
 	if len(bytes.TrimSpace(c.Body())) == 0 {
 		return nil, nil
 	}
@@ -457,11 +457,11 @@ func parseConfirmOfflinePaymentNote(c *fiber.Ctx) (*string, error) {
 	if err := c.BodyParser(req); err != nil {
 		return nil, errors.New("Format request tidak valid")
 	}
-	if req.CatatanAdmin == nil {
+	if req.Notes == nil {
 		return nil, nil
 	}
 
-	trimmed := strings.TrimSpace(*req.CatatanAdmin)
+	trimmed := strings.TrimSpace(*req.Notes)
 	if trimmed == "" {
 		return nil, nil
 	}
@@ -612,7 +612,7 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 		})
 	}
 
-	catatanAdmin, err := parseConfirmOfflinePaymentNote(c)
+	notes, err := parseConfirmOfflinePaymentNotes(c)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Message: err.Error(),
@@ -760,15 +760,15 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 		nowUTC := time.Now().UTC()
 		verifierID := int64(actorID)
 
-		// 7. Update payment menjadi verified
+		// 7. Update payment menjadi verified & 8. Simpan notes ke kolom payments.notes jika tersedia
 		paymentUpdates := map[string]interface{}{
 			"status":      "verified",
 			"verified_by": verifierID,
 			"verified_at": nowUTC,
 			"updated_at":  nowUTC,
 		}
-		if catatanAdmin != nil {
-			paymentUpdates["catatan_admin"] = *catatanAdmin
+		if notes != nil {
+			paymentUpdates["notes"] = *notes
 		}
 
 		payRes := tx.Model(&models.Payment{}).
