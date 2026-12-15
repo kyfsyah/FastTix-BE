@@ -17,6 +17,8 @@ type Payment struct {
 	PaymentType           *string    `gorm:"column:payment_type;type:varchar(50)" json:"payment_type,omitempty"`
 	TransactionStatus     *string    `gorm:"column:transaction_status;type:varchar(30)" json:"transaction_status,omitempty"`
 	SettlementTime        *time.Time `gorm:"column:settlement_time;type:timestamp" json:"settlement_time,omitempty"`
+	SnapToken             *string    `gorm:"column:snap_token;type:text" json:"-"`
+	SnapRedirectURL       *string    `gorm:"column:snap_redirect_url;type:text" json:"-"`
 	CreatedAt             time.Time  `gorm:"column:created_at;type:timestamp;default:CURRENT_TIMESTAMP" json:"created_at"`
 	UpdatedAt             time.Time  `gorm:"column:updated_at;type:timestamp;default:CURRENT_TIMESTAMP" json:"updated_at"`
 

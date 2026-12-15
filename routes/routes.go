@@ -135,6 +135,7 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/orders/:id", middleware.Protected, controllers.GetMyOrderByID)
 	api.Get("/orders/:id/tickets", middleware.Protected, controllers.GetMyOrderTickets)
 	api.Post("/orders", middleware.Protected, controllers.CreateOrder)
+	api.Post("/orders/:id/pay", middleware.Protected, controllers.CreateOrderPayment)
 
 	// Customer Ticket routes (Protected, customer only)
 	api.Get("/tickets/:identifier", middleware.Protected, controllers.GetMyTicketDetail)
