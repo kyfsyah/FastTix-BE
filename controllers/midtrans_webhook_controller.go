@@ -1,0 +1,452 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"fasttix-backend/config"
+	"fasttix-backend/models"
+	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var (
+	errWebhookPaymentNotFound  = errors.New("data pembayaran tidak ditemukan")
+	errWebhookOrderNotFound    = errors.New("order terkait tidak ditemukan")
+	errWebhookNotOnlineOrder   = errors.New("webhook hanya berlaku untuk order online")
+	errWebhookAmountMismatch   = errors.New("nominal notifikasi tidak sesuai dengan data pembayaran")
+	errWebhookPaymentConflict  = errors.New("status pembayaran berubah bersamaan saat verifikasi")
+	errWebhookOrderStateChange = errors.New("status order berubah bersamaan saat verifikasi")
+)
+
+type midtransNotificationRequest struct {
+	OrderID           string `json:"order_id"`
+	StatusCode        string `json:"status_code"`
+	GrossAmount       string `json:"gross_amount"`
+	SignatureKey      string `json:"signature_key"`
+	TransactionStatus string `json:"transaction_status"`
+	FraudStatus       string `json:"fraud_status"`
+	TransactionID     string `json:"transaction_id"`
+	PaymentType       string `json:"payment_type"`
+	SettlementTime    string `json:"settlement_time"`
+	TransactionTime   string `json:"transaction_time"`
+}
+
+type midtransWebhookData struct {
+	MidtransOrderID   string `json:"midtrans_order_id"`
+	OrderID           int64  `json:"order_id"`
+	OrderStatus       string `json:"order_status"`
+	PaymentID         int64  `json:"payment_id"`
+	PaymentStatus     string `json:"payment_status"`
+	TransactionStatus string `json:"transaction_status"`
+	TotalTiket        int    `json:"total_tiket"`
+}
+
+type midtransWebhookResponse struct {
+	Message string               `json:"message"`
+	Data    *midtransWebhookData `json:"data,omitempty"`
+}
+
+type midtransNotificationOutcome int
+
+const (
+	midtransOutcomeIgnoreUnknown midtransNotificationOutcome = iota
+	midtransOutcomeSuccess
+	midtransOutcomePending
+	midtransOutcomeFailed
+)
+
+func classifyMidtransNotification(trxStatus, fraudStatus string) midtransNotificationOutcome {
+	switch trxStatus {
+	case "settlement":
+		return midtransOutcomeSuccess
+	case "capture":
+		// Pembayaran capture (kartu kredit) hanya dianggap berhasil jika fraud_status == "accept".
+		if fraudStatus == "accept" {
+			return midtransOutcomeSuccess
+		}
+		if fraudStatus == "challenge" {
+			return midtransOutcomePending
+		}
+		if fraudStatus == "deny" {
+			return midtransOutcomeFailed
+		}
+		return midtransOutcomeIgnoreUnknown
+	case "pending":
+		return midtransOutcomePending
+	case "deny", "cancel", "expire", "failure":
+		return midtransOutcomeFailed
+	default:
+		return midtransOutcomeIgnoreUnknown
+	}
+}
+
+func parseMidtransTimestamp(raw string, fallbackUTC time.Time) time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallbackUTC.UTC()
+	}
+
+	layoutsWithZone := []string{
+		"2006-01-02 15:04:05 -0700",
+		time.RFC3339,
+		time.RFC3339Nano,
+	}
+	for _, layout := range layoutsWithZone {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.UTC()
+		}
+	}
+
+	if parsedLocal, err := time.ParseInLocation("2006-01-02 15:04:05", trimmed, midtransWIBLocation); err == nil {
+		return parsedLocal.UTC()
+	}
+
+	return fallbackUTC.UTC()
+}
+
+func parseMidtransNotificationGrossAmount(raw string) (models.Rupiah, error) {
+	var parsed models.Rupiah
+	if err := parsed.Scan(raw); err != nil {
+		return 0, err
+	}
+	if int64(parsed) <= 0 {
+		return 0, errors.New("gross_amount harus lebih dari 0")
+	}
+	return parsed, nil
+}
+
+func applyMidtransMetadataUpdates(updates map[string]interface{}, req *midtransNotificationRequest, trxStatus string, nowUTC time.Time) {
+	updates["transaction_status"] = trxStatus
+	updates["updated_at"] = nowUTC
+	if trxID := strings.TrimSpace(req.TransactionID); trxID != "" {
+		updates["midtrans_transaction_id"] = trxID
+	}
+	if payType := strings.TrimSpace(req.PaymentType); payType != "" {
+		updates["payment_type"] = payType
+	}
+}
+
+func respondMidtransWebhookError(c *fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, errWebhookPaymentNotFound), errors.Is(err, errWebhookOrderNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Data pembayaran tidak ditemukan",
+		})
+	case errors.Is(err, errWebhookAmountMismatch):
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Nominal notifikasi pembayaran tidak sesuai",
+		})
+	case errors.Is(err, errWebhookNotOnlineOrder):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Notifikasi tidak berlaku untuk jenis order ini",
+		})
+	case errors.Is(err, errConfirmOrderItemsEmpty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Order tidak memiliki item tiket",
+		})
+	case errors.Is(err, errConfirmOrderItemInvalidQty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Quantity setiap item tiket tidak valid",
+		})
+	default:
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memproses notifikasi pembayaran",
+		})
+	}
+}
+
+// HandleMidtransNotification - POST /api/payments/midtrans/notification (Public webhook)
+func HandleMidtransNotification(c *fiber.Ctx) error {
+	req := new(midtransNotificationRequest)
+	if err := c.BodyParser(req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format payload notifikasi Midtrans tidak valid",
+		})
+	}
+
+	if strings.TrimSpace(req.OrderID) == "" ||
+		strings.TrimSpace(req.StatusCode) == "" ||
+		strings.TrimSpace(req.GrossAmount) == "" ||
+		strings.TrimSpace(req.SignatureKey) == "" ||
+		strings.TrimSpace(req.TransactionStatus) == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Payload notifikasi Midtrans tidak lengkap",
+		})
+	}
+
+	midtransCfg, err := loadMidtransConfigFunc()
+	if err != nil {
+		log.Printf("[MIDTRANS WEBHOOK ERROR] konfigurasi Midtrans tidak valid: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Konfigurasi layanan pembayaran belum tersedia",
+		})
+	}
+
+	validSig, sigErr := midtransCfg.VerifyNotificationSignature(req.OrderID, req.StatusCode, req.GrossAmount, req.SignatureKey)
+	if sigErr != nil || !validSig {
+		log.Printf("[MIDTRANS WEBHOOK WARN] signature tidak valid untuk order_id=%s status_code=%s", strings.TrimSpace(req.OrderID), strings.TrimSpace(req.StatusCode))
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Signature notifikasi Midtrans tidak valid",
+		})
+	}
+
+	notifGrossAmount, err := parseMidtransNotificationGrossAmount(req.GrossAmount)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format gross_amount notifikasi tidak valid",
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	ctx := c.UserContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db := config.DB.WithContext(ctx)
+
+	var lookupPayment models.Payment
+	if err := db.Where("midtrans_order_id = ?", req.OrderID).First(&lookupPayment).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("[MIDTRANS WEBHOOK WARN] payment tidak ditemukan untuk midtrans_order_id=%s", strings.TrimSpace(req.OrderID))
+			return respondMidtransWebhookError(c, errWebhookPaymentNotFound)
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mencari data pembayaran",
+		})
+	}
+
+	trxStatus := strings.ToLower(strings.TrimSpace(req.TransactionStatus))
+	fraudStatus := strings.ToLower(strings.TrimSpace(req.FraudStatus))
+	outcome := classifyMidtransNotification(trxStatus, fraudStatus)
+
+	var respData midtransWebhookData
+	respMessage := "Notifikasi Midtrans berhasil diproses"
+
+	err = db.Transaction(func(tx *gorm.DB) error {
+		// Kunci order terlebih dahulu lalu payment (urutan sama dengan alur transaksi lain agar bebas deadlock).
+		var lockedOrder models.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", lookupPayment.OrderID).
+			First(&lockedOrder).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errWebhookOrderNotFound
+			}
+			return err
+		}
+
+		var lockedPayment models.Payment
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND order_id = ?", lookupPayment.ID, lockedOrder.ID).
+			First(&lockedPayment).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errWebhookPaymentNotFound
+			}
+			return err
+		}
+
+		if lockedPayment.MidtransOrderID == nil || *lockedPayment.MidtransOrderID != req.OrderID {
+			return errWebhookPaymentNotFound
+		}
+
+		salesChannel := strings.ToLower(strings.TrimSpace(lockedOrder.SalesChannel))
+		if salesChannel == "" {
+			salesChannel = "online"
+		}
+		if salesChannel != "online" {
+			return errWebhookNotOnlineOrder
+		}
+
+		if notifGrossAmount != lockedPayment.JumlahBayar || notifGrossAmount != lockedOrder.TotalHarga {
+			log.Printf("[MIDTRANS WEBHOOK WARN] nominal tidak cocok midtrans_order_id=%s order_id=%d notif=%d payment=%d order=%d",
+				req.OrderID, lockedOrder.ID, int64(notifGrossAmount), int64(lockedPayment.JumlahBayar), int64(lockedOrder.TotalHarga))
+			return errWebhookAmountMismatch
+		}
+
+		paymentStatus := strings.ToLower(strings.TrimSpace(lockedPayment.Status))
+		orderStatus := strings.ToLower(strings.TrimSpace(lockedOrder.Status))
+		nowUTC := paymentNowFunc().UTC()
+
+		respData = midtransWebhookData{
+			MidtransOrderID:   req.OrderID,
+			OrderID:           lockedOrder.ID,
+			OrderStatus:       orderStatus,
+			PaymentID:         lockedPayment.ID,
+			PaymentStatus:     paymentStatus,
+			TransactionStatus: trxStatus,
+		}
+
+		if outcome == midtransOutcomeIgnoreUnknown {
+			log.Printf("[MIDTRANS WEBHOOK INFO] status notifikasi belum dikenal order_id=%d payment_id=%d trx_status=%s fraud_status=%s",
+				lockedOrder.ID, lockedPayment.ID, trxStatus, fraudStatus)
+			respMessage = "Status notifikasi tidak memerlukan perubahan transaksi"
+			return nil
+		}
+
+		if paymentStatus == "verified" {
+			respMessage = "Pembayaran sudah terverifikasi sebelumnya"
+			return nil
+		}
+
+		switch outcome {
+		case midtransOutcomeSuccess:
+			if orderStatus == "paid" {
+				// Order sudah dibayar melalui percobaan/notifikasi sebelumnya; jangan menerbitkan tiket ulang.
+				if paymentStatus == "pending" {
+					anomalyNote := "Notifikasi pembayaran sukses diterima saat order sudah paid; ditandai rejected tanpa menerbitkan tiket ulang"
+					updates := map[string]interface{}{
+						"status": "rejected",
+						"notes":  anomalyNote,
+					}
+					applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+					if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
+						return err
+					}
+					respData.PaymentStatus = "rejected"
+				}
+				log.Printf("[MIDTRANS WEBHOOK WARN] order sudah paid saat menerima settlement order_id=%d payment_id=%d", lockedOrder.ID, lockedPayment.ID)
+				respMessage = "Order sudah berstatus paid sebelumnya"
+				return nil
+			}
+
+			if orderStatus == "expired" || orderStatus == "cancelled" {
+				settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+				anomalyNote := fmt.Sprintf("Pembayaran sukses terlambat (%s) diterima saat order berstatus %s; perlu tindak lanjut refund manual", trxStatus, orderStatus)
+				updates := map[string]interface{}{
+					"settlement_time": settledAt,
+					"notes":           anomalyNote,
+				}
+				if paymentStatus == "pending" {
+					updates["status"] = "rejected"
+					respData.PaymentStatus = "rejected"
+				}
+				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+				if err := tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error; err != nil {
+					return err
+				}
+				log.Printf("[MIDTRANS WEBHOOK ANOMALY] pembayaran berhasil terlambat order_id=%d payment_id=%d order_status=%s midtrans_order_id=%s trx_status=%s",
+					lockedOrder.ID, lockedPayment.ID, orderStatus, req.OrderID, trxStatus)
+				respMessage = "Notifikasi diterima: order sudah kedaluwarsa atau dibatalkan, tiket tidak diterbitkan"
+				return nil
+			}
+
+			if orderStatus != "pending" {
+				log.Printf("[MIDTRANS WEBHOOK WARN] status order tidak valid untuk verifikasi order_id=%d order_status=%s", lockedOrder.ID, orderStatus)
+				return nil
+			}
+
+			if paymentStatus != "pending" {
+				settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+				anomalyNote := fmt.Sprintf("Notifikasi sukses (%s) diterima untuk payment berstatus %s; tidak dapat diverifikasi ulang", trxStatus, paymentStatus)
+				updates := map[string]interface{}{
+					"settlement_time": settledAt,
+					"notes":           anomalyNote,
+				}
+				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+				if err := tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error; err != nil {
+					return err
+				}
+				log.Printf("[MIDTRANS WEBHOOK ANOMALY] notifikasi sukses diterima pada payment status=%s order_id=%d payment_id=%d", paymentStatus, lockedOrder.ID, lockedPayment.ID)
+				respMessage = "Notifikasi diterima: status pembayaran sudah ditolak sebelumnya"
+				return nil
+			}
+
+			paidAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+
+			payUpdates := map[string]interface{}{
+				"status":          "verified",
+				"verified_at":     nowUTC,
+				"settlement_time": paidAt,
+			}
+			applyMidtransMetadataUpdates(payUpdates, req, trxStatus, nowUTC)
+
+			payRes := tx.Model(&models.Payment{}).
+				Where("id = ? AND status = ?", lockedPayment.ID, "pending").
+				Updates(payUpdates)
+			if payRes.Error != nil {
+				return payRes.Error
+			}
+			if payRes.RowsAffected != 1 {
+				return errWebhookPaymentConflict
+			}
+
+			orderRes := tx.Model(&models.Order{}).
+				Where("id = ? AND status = ? AND sales_channel = ?", lockedOrder.ID, "pending", "online").
+				Updates(map[string]interface{}{
+					"status":     "paid",
+					"paid_at":    paidAt,
+					"updated_at": nowUTC,
+				})
+			if orderRes.Error != nil {
+				return orderRes.Error
+			}
+			if orderRes.RowsAffected != 1 {
+				return errWebhookOrderStateChange
+			}
+
+			var orderItems []models.OrderItem
+			if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&orderItems).Error; err != nil {
+				return err
+			}
+
+			issuedCount, err := issueOrderTicketsIdempotentInTx(tx, orderItems, nowUTC)
+			if err != nil {
+				return err
+			}
+
+			respData.OrderStatus = "paid"
+			respData.PaymentStatus = "verified"
+			respData.TotalTiket = issuedCount
+			respMessage = "Pembayaran berhasil diverifikasi dan tiket berhasil diterbitkan"
+			return nil
+
+		case midtransOutcomePending:
+			if orderStatus == "paid" || paymentStatus == "rejected" {
+				return nil
+			}
+			updates := map[string]interface{}{}
+			applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+			if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
+				return err
+			}
+			respMessage = "Pembayaran masih menunggu penyelesaian"
+			return nil
+
+		case midtransOutcomeFailed:
+			if paymentStatus == "pending" {
+				updates := map[string]interface{}{
+					"status": "rejected",
+				}
+				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+				if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
+					return err
+				}
+				respData.PaymentStatus = "rejected"
+			}
+			// Order tetap pending selama masa berlaku belum habis agar customer masih bisa mencoba bayar ulang.
+			respMessage = "Pembayaran gagal dicatat tanpa membatalkan order"
+			return nil
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return respondMidtransWebhookError(c, err)
+	}
+
+	return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+		Message: respMessage,
+		Data:    &respData,
+	})
+}

@@ -137,6 +137,9 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/orders", middleware.Protected, controllers.CreateOrder)
 	api.Post("/orders/:id/pay", middleware.Protected, controllers.CreateOrderPayment)
 
+	// Midtrans Webhook route (Public, diverifikasi menggunakan signature_key)
+	api.Post("/payments/midtrans/notification", controllers.HandleMidtransNotification)
+
 	// Customer Ticket routes (Protected, customer only)
 	api.Get("/tickets/:identifier", middleware.Protected, controllers.GetMyTicketDetail)
 

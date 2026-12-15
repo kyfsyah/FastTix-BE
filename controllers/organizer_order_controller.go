@@ -591,6 +591,49 @@ func buildTicketsForOrderItems(orderItems []models.OrderItem, issuedAt time.Time
 	return tickets, nil
 }
 
+func hasExistingOrderTicketsInTx(tx *gorm.DB, orderItems []models.OrderItem) (bool, error) {
+	if len(orderItems) == 0 {
+		return false, errConfirmOrderItemsEmpty
+	}
+
+	orderItemIDs := make([]int64, len(orderItems))
+	for i, item := range orderItems {
+		orderItemIDs[i] = item.ID
+	}
+
+	var existingTicketCount int64
+	if err := tx.Model(&models.Ticket{}).
+		Where("order_item_id IN ?", orderItemIDs).
+		Count(&existingTicketCount).Error; err != nil {
+		return false, err
+	}
+	return existingTicketCount > 0, nil
+}
+
+func createOrderTicketsInTx(tx *gorm.DB, orderItems []models.OrderItem, issuedAt time.Time) (int, error) {
+	ticketsToCreate, err := buildTicketsForOrderItems(orderItems, issuedAt)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.CreateInBatches(&ticketsToCreate, 500).Error; err != nil {
+		return 0, err
+	}
+	return len(ticketsToCreate), nil
+}
+
+// issueOrderTicketsIdempotentInTx menerbitkan tiket sejumlah quantity orderItems
+// hanya jika belum ada tiket yang pernah diterbitkan untuk orderItems tersebut.
+func issueOrderTicketsIdempotentInTx(tx *gorm.DB, orderItems []models.OrderItem, issuedAt time.Time) (int, error) {
+	exists, err := hasExistingOrderTicketsInTx(tx, orderItems)
+	if err != nil {
+		return 0, err
+	}
+	if exists {
+		return 0, nil
+	}
+	return createOrderTicketsInTx(tx, orderItems, issuedAt)
+}
+
 // ConfirmOfflineOrderPayment - POST /api/organizer/orders/:id/confirm-payment (Protected + AdminOrOrganizer)
 func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 	actorID, actorRole := getAuthUser(c)
@@ -741,19 +784,12 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 			return errOrderDifferentEvents
 		}
 
-		orderItemIDs := make([]int64, len(orderItems))
-		for i, item := range orderItems {
-			orderItemIDs[i] = item.ID
-		}
-
 		// 6. Pastikan tiket belum pernah diterbitkan
-		var existingTicketCount int64
-		if err := tx.Model(&models.Ticket{}).
-			Where("order_item_id IN ?", orderItemIDs).
-			Count(&existingTicketCount).Error; err != nil {
+		ticketsExists, err := hasExistingOrderTicketsInTx(tx, orderItems)
+		if err != nil {
 			return err
 		}
-		if existingTicketCount > 0 {
+		if ticketsExists {
 			return errConfirmTicketsAlreadyIssued
 		}
 
@@ -797,15 +833,12 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 		}
 
 		// 9. Terbitkan tiket sebanyak quantity tiap order_item
-		ticketsToCreate, err := buildTicketsForOrderItems(orderItems, nowUTC)
+		issuedCount, err := createOrderTicketsInTx(tx, orderItems, nowUTC)
 		if err != nil {
 			return err
 		}
-		if err := tx.CreateInBatches(&ticketsToCreate, 500).Error; err != nil {
-			return err
-		}
 
-		totalTiket = len(ticketsToCreate)
+		totalTiket = issuedCount
 		return nil
 	})
 
