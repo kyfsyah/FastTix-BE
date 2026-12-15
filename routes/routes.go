@@ -33,6 +33,9 @@ func SetupRoutes(app *fiber.App) {
 	loginLimiter := newAuthRateLimiter(5, time.Minute)
 	refreshLimiter := newAuthRateLimiter(10, time.Minute)
 	logoutLimiter := newAuthRateLimiter(10, time.Minute)
+	forgotPasswordLimiter := newAuthRateLimiter(5, time.Minute)
+	resetPasswordLimiter := newAuthRateLimiter(10, time.Minute)
+	changePasswordLimiter := newAuthRateLimiter(10, time.Minute)
 
 	// Auth routes
 	api.Post("/register", registerLimiter, controllers.Register)
@@ -40,6 +43,9 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/refresh", refreshLimiter, controllers.RefreshToken)
 	api.Post("/logout", logoutLimiter, controllers.Logout)
 	api.Get("/profile", middleware.Protected, controllers.Profile)
+	api.Post("/change-password", middleware.Protected, changePasswordLimiter, controllers.ChangePassword)
+	api.Post("/forgot-password", forgotPasswordLimiter, controllers.ForgotPassword)
+	api.Post("/reset-password", resetPasswordLimiter, controllers.ResetPassword)
 
 	// Singer routes
 	api.Get("/singers", controllers.GetSingers)
