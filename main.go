@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 
 	"fasttix-backend/config"
 	"fasttix-backend/routes"
+	"fasttix-backend/services"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
@@ -23,6 +25,14 @@ func main() {
 
 	// Ensure connection pool is closed on exit
 	defer config.CloseDB()
+
+	// Start background worker to expire unpaid online orders and restore ticket quotas
+	expiryCtx, stopExpiryWorker := context.WithCancel(context.Background())
+	expiryDone := services.StartOrderExpiryWorker(expiryCtx, config.DB, services.DefaultOrderExpiryInterval)
+	defer func() {
+		stopExpiryWorker()
+		<-expiryDone
+	}()
 
 	// Initialize Fiber app (allow 5 MB file upload + multipart overhead)
 	app := fiber.New(fiber.Config{
