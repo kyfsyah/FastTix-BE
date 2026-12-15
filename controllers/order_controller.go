@@ -566,9 +566,6 @@ func parseOrderPagination(c *fiber.Ctx) (int, int, int, error) {
 
 func preloadCustomerOrderRelations(db *gorm.DB) *gorm.DB {
 	return db.
-		Preload("Payment", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, order_id, metode_pembayaran, jumlah_bayar, status, payment_type, transaction_status, settlement_time, verified_at")
-		}).
 		Preload("OrderItems", func(tx *gorm.DB) *gorm.DB {
 			return tx.Order("id ASC")
 		}).
@@ -581,6 +578,69 @@ func preloadCustomerOrderRelations(db *gorm.DB) *gorm.DB {
 		Preload("OrderItems.EventTicket.Event.Venue", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama, kota")
 		})
+}
+
+func isNewerOrderPayment(candidate, current *models.Payment) bool {
+	if candidate == nil {
+		return false
+	}
+	if current == nil {
+		return true
+	}
+	candTime := candidate.CreatedAt.UTC()
+	currTime := current.CreatedAt.UTC()
+	if candTime.After(currTime) {
+		return true
+	}
+	if candTime.Before(currTime) {
+		return false
+	}
+	return candidate.ID > current.ID
+}
+
+// attachLatestPaymentsToOrders memuat paling banyak satu payment terbaru per order berdasarkan
+// created_at paling baru dan id terbesar sebagai penentu, agar tidak bergantung pada perilaku overwrite has-one GORM Preload.
+func attachLatestPaymentsToOrders(db *gorm.DB, orders []models.Order) error {
+	if len(orders) == 0 {
+		return nil
+	}
+
+	orderIDSet := make(map[int64]bool, len(orders))
+	orderIDs := make([]int64, 0, len(orders))
+	for i := range orders {
+		orders[i].Payment = nil
+		if orders[i].ID > 0 && !orderIDSet[orders[i].ID] {
+			orderIDSet[orders[i].ID] = true
+			orderIDs = append(orderIDs, orders[i].ID)
+		}
+	}
+	if len(orderIDs) == 0 {
+		return nil
+	}
+
+	var payments []models.Payment
+	if err := db.
+		Select("id, order_id, metode_pembayaran, jumlah_bayar, status, payment_type, transaction_status, settlement_time, verified_at, created_at").
+		Where("order_id IN ?", orderIDs).
+		Order("created_at DESC, id DESC").
+		Find(&payments).Error; err != nil {
+		return err
+	}
+
+	latestByOrderID := make(map[int64]*models.Payment, len(orderIDs))
+	for i := range payments {
+		candidate := &payments[i]
+		if isNewerOrderPayment(candidate, latestByOrderID[candidate.OrderID]) {
+			latestByOrderID[candidate.OrderID] = candidate
+		}
+	}
+
+	for i := range orders {
+		if latest, ok := latestByOrderID[orders[i].ID]; ok {
+			orders[i].Payment = latest
+		}
+	}
+	return nil
 }
 
 func extractEventAndVenueFromOrderItems(items []models.OrderItem) (*customerOrderEventDTO, *customerOrderVenueDTO) {
@@ -738,6 +798,12 @@ func GetMyOrders(c *fiber.Ctx) error {
 		})
 	}
 
+	if err := attachLatestPaymentsToOrders(db, orders); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data pembayaran order",
+		})
+	}
+
 	result := make([]customerOrderSummaryDTO, 0, len(orders))
 	for _, ord := range orders {
 		result = append(result, buildCustomerOrderSummaryDTO(ord))
@@ -792,6 +858,14 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 			Message: "Gagal mengambil detail order",
 		})
 	}
+
+	singleOrder := []models.Order{order}
+	if err := attachLatestPaymentsToOrders(db, singleOrder); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data pembayaran order",
+		})
+	}
+	order = singleOrder[0]
 
 	ticketDTOs := []customerOrderTicketDTO{}
 	if strings.EqualFold(strings.TrimSpace(order.Status), "paid") && len(order.OrderItems) > 0 {

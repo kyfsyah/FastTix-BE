@@ -179,18 +179,22 @@ type stubOrderDBState struct {
 	ticketsList    []stubTicketRow
 	orderTotal     int64
 	orderQueries   []string
+	paymentQueries []string
 	ticketsQueried int
 	queryErr       error
 }
 
 type stubPaymentRow struct {
-	id               int64
-	orderID          int64
-	metodePembayaran string
-	jumlahBayar      int64
-	status           string
-	verifiedBy       int64
-	notes            string
+	id                int64
+	orderID           int64
+	metodePembayaran  string
+	jumlahBayar       int64
+	status            string
+	paymentType       string
+	transactionStatus string
+	verifiedBy        int64
+	notes             string
+	createdAt         time.Time
 }
 
 type stubEventRow struct {
@@ -404,6 +408,7 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 		}, nil
 	}
 	if strings.Contains(qLower, `from "payments"`) {
+		c.state.paymentQueries = append(c.state.paymentQueries, query)
 		orderIDs := make(map[int64]bool)
 		for _, a := range args {
 			if oid, ok := a.Value.(int64); ok {
@@ -415,10 +420,20 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 			if len(orderIDs) > 0 && !orderIDs[p.orderID] {
 				continue
 			}
-			rows = append(rows, []driver.Value{p.id, p.orderID, p.metodePembayaran, p.jumlahBayar, p.status})
+			var payTypeVal, trxStatusVal driver.Value
+			if p.paymentType != "" {
+				payTypeVal = p.paymentType
+			}
+			if p.transactionStatus != "" {
+				trxStatusVal = p.transactionStatus
+			}
+			rows = append(rows, []driver.Value{
+				p.id, p.orderID, p.metodePembayaran, p.jumlahBayar, p.status,
+				payTypeVal, trxStatusVal, p.createdAt,
+			})
 		}
 		return &stubGenericRows{
-			cols: []string{"id", "order_id", "metode_pembayaran", "jumlah_bayar", "status"},
+			cols: []string{"id", "order_id", "metode_pembayaran", "jumlah_bayar", "status", "payment_type", "transaction_status", "created_at"},
 			rows: rows,
 		}, nil
 	}
@@ -1174,6 +1189,215 @@ func TestGetOrders_WithStubDB(t *testing.T) {
 		respMissing, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/999", nil))
 		if respMissing.StatusCode != fiber.StatusNotFound {
 			t.Errorf("missing order status = %d, expected 404", respMissing.StatusCode)
+		}
+	})
+}
+
+func TestGetOrders_DeterministicLatestPayment(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	baseTime := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	newCustomerApp := func(userID int) *fiber.App {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", userID)
+			c.Locals("userRole", "customer")
+			return c.Next()
+		})
+		app.Get("/api/orders", GetMyOrders)
+		app.Get("/api/orders/:id", GetMyOrderByID)
+		return app
+	}
+
+	// Setup mencakup semua 6 skenario sekaligus pada GET /api/orders dan diverifikasi juga per ID pada GET /api/orders/:id:
+	// - Order 1: 1 payment saja (pending)
+	// - Order 2: beberapa payment beda created_at (lama rejected, terbaru verified) -> urutan di stub dibalik sengaja
+	// - Order 3: 2 payment dengan created_at PERSIS sama -> ID lebih besar (302) harus dipilih meski muncul lebih dulu/belakangan
+	// - Order 4: 0 payment (tanpa payment)
+	// - Order 5: payment order berbeda agar memastikan tidak tertukar antar order
+	state := &stubOrderDBState{
+		orderTotal: 5,
+		orders: []stubOrderRow{
+			{
+				id: 5, kodeOrder: "FTX-ORDER-5", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 500000, adminFee: 25000, totalHarga: 525000,
+				status: "pending", salesChannel: "online", createdAt: baseTime.Add(4 * time.Minute), updatedAt: baseTime.Add(4 * time.Minute),
+			},
+			{
+				id: 4, kodeOrder: "FTX-ORDER-4", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 400000, adminFee: 20000, totalHarga: 420000,
+				status: "pending", salesChannel: "online", createdAt: baseTime.Add(3 * time.Minute), updatedAt: baseTime.Add(3 * time.Minute),
+			},
+			{
+				id: 3, kodeOrder: "FTX-ORDER-3", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 300000, adminFee: 15000, totalHarga: 315000,
+				status: "pending", salesChannel: "online", createdAt: baseTime.Add(2 * time.Minute), updatedAt: baseTime.Add(2 * time.Minute),
+			},
+			{
+				id: 2, kodeOrder: "FTX-ORDER-2", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 200000, adminFee: 10000, totalHarga: 210000,
+				status: "paid", salesChannel: "online", createdAt: baseTime.Add(1 * time.Minute), updatedAt: baseTime.Add(1 * time.Minute),
+			},
+			{
+				id: 1, kodeOrder: "FTX-ORDER-1", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 100000, adminFee: 5000, totalHarga: 105000,
+				status: "pending", salesChannel: "online", createdAt: baseTime, updatedAt: baseTime,
+			},
+		},
+		paymentsList: []stubPaymentRow{
+			// Order 1: satu payment
+			{id: 101, orderID: 1, metodePembayaran: "midtrans", jumlahBayar: 105000, status: "pending", paymentType: "qris", transactionStatus: "pending", createdAt: baseTime},
+			// Order 2: terbaru (verified) muncul di awal, yang lama (rejected) muncul di akhir (menguji agar tidak tertimpa balik ke lama)
+			{id: 202, orderID: 2, metodePembayaran: "midtrans", jumlahBayar: 210000, status: "verified", paymentType: "qris", transactionStatus: "settlement", createdAt: baseTime.Add(5 * time.Minute)},
+			{id: 201, orderID: 2, metodePembayaran: "midtrans", jumlahBayar: 210000, status: "rejected", paymentType: "echannel", transactionStatus: "deny", createdAt: baseTime.Add(1 * time.Minute)},
+			// Order 3: dua payment dengan created_at identik -> ID lebih besar (302, bank_transfer/pending) harus menang atas 301 (credit_card/rejected)
+			{id: 302, orderID: 3, metodePembayaran: "midtrans", jumlahBayar: 315000, status: "pending", paymentType: "bank_transfer", transactionStatus: "pending", createdAt: baseTime.Add(2 * time.Minute)},
+			{id: 301, orderID: 3, metodePembayaran: "midtrans", jumlahBayar: 315000, status: "rejected", paymentType: "credit_card", transactionStatus: "deny", createdAt: baseTime.Add(2 * time.Minute)},
+			// Order 4: tanpa payment (tidak ada entri)
+			// Order 5: payment milik order 5 sendiri
+			{id: 501, orderID: 5, metodePembayaran: "midtrans", jumlahBayar: 525000, status: "rejected", paymentType: "gopay", transactionStatus: "expire", createdAt: baseTime.Add(4 * time.Minute)},
+		},
+	}
+	setupStubOrderDB(t, state)
+	app := newCustomerApp(10)
+
+	t.Run("GET /api/orders returns newest deterministic payment per order across single, multi, tie, empty, and distinct orders", func(t *testing.T) {
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(b))
+		}
+
+		var parsed customerOrderListResponse
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if len(parsed.Data) != 5 {
+			t.Fatalf("expected 5 orders, got %d", len(parsed.Data))
+		}
+
+		byOrderID := make(map[int64]customerOrderSummaryDTO, len(parsed.Data))
+		for _, ord := range parsed.Data {
+			byOrderID[ord.ID] = ord
+		}
+
+		// 1. Order 1: single payment
+		o1 := byOrderID[1]
+		if o1.Payment == nil || o1.Payment.Status != "pending" || o1.Payment.JumlahBayar != 105000 {
+			t.Errorf("Order 1 single payment mismatch: %+v", o1.Payment)
+		}
+
+		// 2 & 3. Order 2: newest verified wins over older rejected
+		o2 := byOrderID[2]
+		if o2.Payment == nil || o2.Payment.Status != "verified" || o2.PaymentStatus != "verified" ||
+			o2.Payment.TransactionStatus == nil || *o2.Payment.TransactionStatus != "settlement" ||
+			o2.Payment.PaymentType == nil || *o2.Payment.PaymentType != "qris" {
+			t.Errorf("Order 2 expected newest verified/settlement/qris payment, got payment=%+v status=%q", o2.Payment, o2.PaymentStatus)
+		}
+
+		// 4. Order 3: same created_at -> largest ID (302 -> bank_transfer/pending) wins over 301
+		o3 := byOrderID[3]
+		if o3.Payment == nil || o3.Payment.Status != "pending" ||
+			o3.Payment.PaymentType == nil || *o3.Payment.PaymentType != "bank_transfer" {
+			t.Errorf("Order 3 expected tie-breaker largest ID payment (bank_transfer/pending), got %+v", o3.Payment)
+		}
+
+		// 5. Order 4: no payment -> nil payment without error or dummy
+		o4 := byOrderID[4]
+		if o4.Payment != nil || o4.PaymentStatus != "pending" {
+			t.Errorf("Order 4 without payment expected nil payment and fallback status pending, got payment=%+v payment_status=%q", o4.Payment, o4.PaymentStatus)
+		}
+
+		// 6. Order 5: separate order payment does not mix with Order 1-4
+		o5 := byOrderID[5]
+		if o5.Payment == nil || o5.Payment.Status != "rejected" || o5.Payment.JumlahBayar != 525000 ||
+			o5.Payment.PaymentType == nil || *o5.Payment.PaymentType != "gopay" {
+			t.Errorf("Order 5 payment mismatch or cross-order leak: %+v", o5.Payment)
+		}
+
+		hasDeterministicOrderBy := false
+		for _, q := range state.paymentQueries {
+			if strings.Contains(strings.ToLower(q), "order by created_at desc, id desc") {
+				hasDeterministicOrderBy = true
+			}
+		}
+		if !hasDeterministicOrderBy {
+			t.Errorf("expected SQL query with ORDER BY created_at DESC, id DESC, got %v", state.paymentQueries)
+		}
+	})
+
+	t.Run("GET /api/orders/:id also selects newest deterministic payment and handles tie and empty payment", func(t *testing.T) {
+		// Order 2 detail -> newest verified payment
+		resp2, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/2", nil))
+		b2, _ := io.ReadAll(resp2.Body)
+		var res2 customerOrderDetailResponse
+		_ = json.Unmarshal(b2, &res2)
+		if resp2.StatusCode != fiber.StatusOK || res2.Data == nil || res2.Data.Payment == nil ||
+			res2.Data.Payment.Status != "verified" {
+			t.Errorf("GET /api/orders/2 expected verified payment, got code=%d data=%+v", resp2.StatusCode, res2.Data)
+		}
+
+		// Order 3 detail -> tie-breaker largest ID payment
+		resp3, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/3", nil))
+		b3, _ := io.ReadAll(resp3.Body)
+		var res3 customerOrderDetailResponse
+		_ = json.Unmarshal(b3, &res3)
+		if resp3.StatusCode != fiber.StatusOK || res3.Data == nil || res3.Data.Payment == nil ||
+			res3.Data.Payment.Status != "pending" || res3.Data.Payment.PaymentType == nil || *res3.Data.Payment.PaymentType != "bank_transfer" {
+			t.Errorf("GET /api/orders/3 expected tie-breaker payment 302, got code=%d data=%+v", resp3.StatusCode, res3.Data)
+		}
+
+		// Order 4 detail -> no payment
+		resp4, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/4", nil))
+		b4, _ := io.ReadAll(resp4.Body)
+		var res4 customerOrderDetailResponse
+		_ = json.Unmarshal(b4, &res4)
+		if resp4.StatusCode != fiber.StatusOK || res4.Data == nil || res4.Data.Payment != nil {
+			t.Errorf("GET /api/orders/4 expected nil payment, got code=%d data=%+v", resp4.StatusCode, res4.Data)
+		}
+	})
+
+	t.Run("selects newest payment regardless of ascending or descending database row return order", func(t *testing.T) {
+		ascState := &stubOrderDBState{
+			orderTotal: 2,
+			orders: []stubOrderRow{
+				{id: 2, kodeOrder: "FTX-ORDER-2", userID: 10, totalHarga: 210000, status: "paid", salesChannel: "online", createdAt: baseTime},
+				{id: 3, kodeOrder: "FTX-ORDER-3", userID: 10, totalHarga: 315000, status: "pending", salesChannel: "online", createdAt: baseTime},
+			},
+			paymentsList: []stubPaymentRow{
+				// Urutan ASC (lama dulu baru terbaru, ID kecil dulu baru besar)
+				{id: 201, orderID: 2, metodePembayaran: "midtrans", jumlahBayar: 210000, status: "rejected", transactionStatus: "deny", createdAt: baseTime.Add(1 * time.Minute)},
+				{id: 202, orderID: 2, metodePembayaran: "midtrans", jumlahBayar: 210000, status: "verified", transactionStatus: "settlement", createdAt: baseTime.Add(5 * time.Minute)},
+				{id: 301, orderID: 3, metodePembayaran: "midtrans", jumlahBayar: 315000, status: "rejected", paymentType: "credit_card", createdAt: baseTime.Add(2 * time.Minute)},
+				{id: 302, orderID: 3, metodePembayaran: "midtrans", jumlahBayar: 315000, status: "pending", paymentType: "bank_transfer", createdAt: baseTime.Add(2 * time.Minute)},
+			},
+		}
+		setupStubOrderDB(t, ascState)
+		ascApp := newCustomerApp(10)
+
+		resp, _ := ascApp.Test(httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+		b, _ := io.ReadAll(resp.Body)
+		var parsed customerOrderListResponse
+		_ = json.Unmarshal(b, &parsed)
+		byID := make(map[int64]customerOrderSummaryDTO, len(parsed.Data))
+		for _, ord := range parsed.Data {
+			byID[ord.ID] = ord
+		}
+		if byID[2].Payment == nil || byID[2].Payment.Status != "verified" {
+			t.Errorf("Order 2 ASC order expected verified payment, got %+v", byID[2].Payment)
+		}
+		if byID[3].Payment == nil || byID[3].Payment.PaymentType == nil || *byID[3].Payment.PaymentType != "bank_transfer" {
+			t.Errorf("Order 3 ASC order expected largest ID 302, got %+v", byID[3].Payment)
 		}
 	})
 }
