@@ -80,6 +80,7 @@ type stubPayDBState struct {
 	txMu            sync.Mutex
 	orders          map[int64]stubPayOrderRow
 	orderItems      []stubPayOrderItemRow
+	eventStatus     string
 	payments        []stubPayPaymentRow
 	nextPaymentID   int64
 	commitCount     int
@@ -91,6 +92,7 @@ type stubPayDBState struct {
 func newStubPayDBState() *stubPayDBState {
 	return &stubPayDBState{
 		orders:        make(map[int64]stubPayOrderRow),
+		eventStatus:   "ongoing",
 		nextPaymentID: 1,
 	}
 }
@@ -423,6 +425,40 @@ func (c *stubPayConn) QueryContext(_ context.Context, query string, args []drive
 		}, nil
 	}
 
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		var rows [][]driver.Value
+		seen := make(map[int64]bool)
+		for _, a := range args {
+			if ticketID, ok := a.Value.(int64); ok && !seen[ticketID] {
+				seen[ticketID] = true
+				rows = append(rows, []driver.Value{
+					ticketID, int64(1), int64(1), int64(4), int64(150000), int64(100), int64(2), time.Now(), time.Now(),
+				})
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "event_id", "kategori_id", "venue_area_id", "harga", "kuota", "terjual", "created_at", "updated_at"},
+			rows: rows,
+		}, nil
+	}
+
+	if strings.Contains(qLower, `from "events"`) {
+		evID := int64(1)
+		if len(args) >= 1 {
+			if id, ok := args[0].Value.(int64); ok && id > 0 {
+				evID = id
+			}
+		}
+		evStatus := c.state.eventStatus
+		if evStatus == "" {
+			evStatus = "ongoing"
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "nama_konser", "status", "penjualan_dibuka", "category_id", "created_at", "updated_at"},
+			rows: [][]driver.Value{{evID, "Konser FastTix", evStatus, true, int64(1), time.Now(), time.Now()}},
+		}, nil
+	}
+
 	return &stubGenericRows{cols: []string{"id"}}, nil
 }
 
@@ -742,6 +778,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expFuture,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 101, orderID: 10, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		setupStubPayDB(t, state)
 
 		srvFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -791,6 +828,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 200000, adminFee: 10000, totalHarga: 210000,
 			status: "pending", salesChannel: "online", expiredAt: &expFuture,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 102, orderID: 11, eventTicketID: 4, namaTiket: "VIP", harga: 200000, quantity: 1, subtotal: 200000}}
 		state.payments = []stubPayPaymentRow{
 			{
 				id: 55, orderID: 11, metodePembayaran: "midtrans", jumlahBayar: 210000, status: "pending",
@@ -843,6 +881,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expFuture,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 103, orderID: 12, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		state.payments = []stubPayPaymentRow{
 			{
 				id: 60, orderID: 12, metodePembayaran: "midtrans", jumlahBayar: 105000, status: "rejected",
@@ -890,6 +929,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expFuture,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 104, orderID: 13, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		setupStubPayDB(t, state)
 
 		var snapCalls atomic.Int32
@@ -953,6 +993,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expSoon,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 105, orderID: 14, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		setupStubPayDB(t, state)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1001,6 +1042,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expSoon,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 106, orderID: 15, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		setupStubPayDB(t, state)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1035,6 +1077,7 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 			subtotal: 100000, adminFee: 5000, totalHarga: 105000,
 			status: "pending", salesChannel: "online", expiredAt: &expFuture,
 		}
+		state.orderItems = []stubPayOrderItemRow{{id: 107, orderID: 16, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
 		setupStubPayDB(t, state)
 
 		t.Setenv("MIDTRANS_ENVIRONMENT", "")
@@ -1069,5 +1112,99 @@ func TestCreateOrderPayment_WithStubDB(t *testing.T) {
 		if len(state.payments) != 0 || state.rollbackCount == 0 {
 			t.Errorf("expected rollback on payment insert failure, payments=%d rollbacks=%d", len(state.payments), state.rollbackCount)
 		}
+	})
+
+	t.Run("cancelled and draft events reject Snap token creation without calling Midtrans", func(t *testing.T) {
+		paymentNowFunc = func() time.Time { return nowUTC }
+		expFuture := nowUTC.Add(10 * time.Minute)
+
+		for _, tc := range []struct {
+			name         string
+			eventStatus  string
+			withReusable bool
+		}{
+			{name: "cancelled event rejected", eventStatus: "cancelled"},
+			{name: "cancelled event blocks stale reusable payment", eventStatus: "cancelled", withReusable: true},
+			{name: "draft event rejected", eventStatus: "draft"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := newStubPayDBState()
+				state.eventStatus = tc.eventStatus
+				state.orders[17] = stubPayOrderRow{
+					id: 17, kodeOrder: "FTX-20261215-EVSTAT", userID: &uid10,
+					namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+					subtotal: 100000, adminFee: 5000, totalHarga: 105000,
+					status: "pending", salesChannel: "online", expiredAt: &expFuture,
+				}
+				state.orderItems = []stubPayOrderItemRow{{id: 108, orderID: 17, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
+				if tc.withReusable {
+					midID := "FTX-20261215-STALE-1"
+					tok := "snap-stale-token"
+					url := "https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-stale-token"
+					state.payments = []stubPayPaymentRow{
+						{
+							id: 70, orderID: 17, metodePembayaran: "midtrans", jumlahBayar: 105000, status: "pending",
+							midtransOrderID: &midID, snapToken: &tok, snapRedirectURL: &url,
+						},
+					}
+				}
+				setupStubPayDB(t, state)
+
+				var snapCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					snapCalls.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}))
+				defer srv.Close()
+				setupTestMidtransEnvAndHook(t, srv, 0)
+
+				app := newCustomerApp(10)
+				resp, _ := app.Test(httptest.NewRequest(http.MethodPost, "/api/orders/17/pay", nil))
+				b, _ := io.ReadAll(resp.Body)
+
+				if resp.StatusCode != fiber.StatusConflict {
+					t.Fatalf("status = %d, expected 409 Conflict, body = %s", resp.StatusCode, string(b))
+				}
+				if snapCalls.Load() != 0 {
+					t.Errorf("Snap API must NOT be called when event is %s, got %d calls", tc.eventStatus, snapCalls.Load())
+				}
+				if !tc.withReusable && len(state.payments) != 0 {
+					t.Errorf("expected 0 saved payments for %s event, got %d", tc.eventStatus, len(state.payments))
+				}
+			})
+		}
+
+		t.Run("event cancelled while Snap HTTP request is in flight rolls back and rejects saving payment", func(t *testing.T) {
+			state := newStubPayDBState()
+			state.eventStatus = "upcoming"
+			state.orders[18] = stubPayOrderRow{
+				id: 18, kodeOrder: "FTX-20261215-MIDCANCEL", userID: &uid10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 100000, adminFee: 5000, totalHarga: 105000,
+				status: "pending", salesChannel: "online", expiredAt: &expFuture,
+			}
+			state.orderItems = []stubPayOrderItemRow{{id: 109, orderID: 18, eventTicketID: 4, namaTiket: "VIP", harga: 100000, quantity: 1, subtotal: 100000}}
+			setupStubPayDB(t, state)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				state.mu.Lock()
+				state.eventStatus = "cancelled"
+				state.mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"token":"snap-race-cancel","redirect_url":"https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-race-cancel"}`))
+			}))
+			defer srv.Close()
+			setupTestMidtransEnvAndHook(t, srv, 0)
+
+			app := newCustomerApp(10)
+			resp, _ := app.Test(httptest.NewRequest(http.MethodPost, "/api/orders/18/pay", nil))
+			if resp.StatusCode != fiber.StatusConflict {
+				b, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, expected 409 Conflict when event cancelled mid-HTTP, body = %s", resp.StatusCode, string(b))
+			}
+			if len(state.payments) != 0 || state.rollbackCount == 0 {
+				t.Errorf("expected rollback and 0 saved payments, payments=%d rollbacks=%d", len(state.payments), state.rollbackCount)
+			}
+		})
 	})
 }

@@ -34,6 +34,8 @@ var (
 	errPayOrderRemainingTooShort = errors.New("sisa waktu pembayaran order terlalu singkat")
 	errPayOrderNotPending        = errors.New("status order tidak memungkinkan untuk membuat pembayaran")
 	errPayOrderInvalidAmount     = errors.New("total pembayaran order harus lebih dari 0")
+	errPaymentEventCancelled     = errors.New("event sudah dibatalkan")
+	errPaymentEventDraft         = errors.New("event masih berstatus draft")
 
 	midtransWIBLocation = time.FixedZone("WIB", 7*60*60)
 
@@ -142,6 +144,21 @@ func validateOrderForSnapPay(order *models.Order, nowUTC time.Time) error {
 	}
 
 	return nil
+}
+
+func validateEventStatusForPaymentCompletion(event *models.Event) (string, error) {
+	if event == nil {
+		return "", errOrderEventNotFound
+	}
+	status := strings.ToLower(strings.TrimSpace(event.Status))
+	switch status {
+	case "cancelled":
+		return status, errPaymentEventCancelled
+	case "draft":
+		return status, errPaymentEventDraft
+	default:
+		return status, nil
+	}
 }
 
 // buildSnapExpiry menyusun objek expiry Midtrans Snap menggunakan unit "minute"
@@ -351,6 +368,34 @@ func respondPayOrderError(c *fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Message: "Total pembayaran order harus lebih dari 0",
 		})
+	case errors.Is(err, errPaymentEventCancelled):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Pembayaran tidak dapat dibuat karena event sudah dibatalkan",
+		})
+	case errors.Is(err, errPaymentEventDraft):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Pembayaran tidak dapat dibuat karena event masih berstatus draft",
+		})
+	case errors.Is(err, errConfirmOrderItemsEmpty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Order tidak memiliki item tiket",
+		})
+	case errors.Is(err, errConfirmOrderItemInvalidQty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Quantity setiap item tiket harus lebih dari nol",
+		})
+	case errors.Is(err, errOrderDifferentEvents):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Seluruh item order harus berasal dari event yang sama",
+		})
+	case errors.Is(err, errOrderTicketNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Tiket event pada order tidak ditemukan",
+		})
+	case errors.Is(err, errOrderEventNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Konser tidak ditemukan",
+		})
 	case isUniqueConstraintError(err):
 		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 			Message: "Terjadi konflik kode transaksi pembayaran, silakan coba lagi",
@@ -410,6 +455,14 @@ func CreateOrderPayment(c *fiber.Ctx) error {
 
 	nowUTC := paymentNowFunc().UTC()
 	if err := validateOrderForSnapPay(&order, nowUTC); err != nil {
+		return respondPayOrderError(c, err)
+	}
+
+	orderEvent, err := resolveOrderEvent(db, order.OrderItems)
+	if err != nil {
+		return respondPayOrderError(c, err)
+	}
+	if _, err := validateEventStatusForPaymentCompletion(orderEvent); err != nil {
 		return respondPayOrderError(c, err)
 	}
 
@@ -494,6 +547,18 @@ func CreateOrderPayment(c *fiber.Ctx) error {
 		}
 		if !snapExpiresAt.After(saveNowUTC) || snapExpiresAt.After(lockedOrder.ExpiredAt.UTC()) {
 			return errPayOrderExpired
+		}
+
+		var txOrderItems []models.OrderItem
+		if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&txOrderItems).Error; err != nil {
+			return err
+		}
+		txEvent, err := resolveOrderEvent(tx, txOrderItems)
+		if err != nil {
+			return err
+		}
+		if _, err := validateEventStatusForPaymentCompletion(txEvent); err != nil {
+			return err
 		}
 
 		var txPayments []models.Payment

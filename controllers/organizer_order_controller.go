@@ -730,6 +730,10 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 		})
 	}
 
+	if _, err := validateEventStatusForPaymentCompletion(event); err != nil {
+		return respondConfirmOfflinePaymentError(c, err)
+	}
+
 	totalTiket := 0
 
 	err = ctxDB.Transaction(func(tx *gorm.DB) error {
@@ -782,6 +786,9 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 		}
 		if txEvent.ID != event.ID {
 			return errOrderDifferentEvents
+		}
+		if _, err := validateEventStatusForPaymentCompletion(txEvent); err != nil {
+			return err
 		}
 
 		// 6. Pastikan tiket belum pernah diterbitkan
@@ -843,64 +850,7 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 	})
 
 	if err != nil {
-		switch {
-		case errors.Is(err, errConfirmOrderNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
-				Message: "Order tidak ditemukan",
-			})
-		case errors.Is(err, errConfirmPaymentNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
-				Message: "Data pembayaran order tidak ditemukan",
-			})
-		case errors.Is(err, errOrderTicketNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
-				Message: "Tiket event pada order tidak ditemukan",
-			})
-		case errors.Is(err, errOrderEventNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
-				Message: "Konser tidak ditemukan",
-			})
-		case errors.Is(err, errConfirmOrderNotOffline):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Hanya order offline yang dapat dikonfirmasi melalui endpoint ini",
-			})
-		case errors.Is(err, errConfirmOrderNotPending):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Order tidak berstatus pending dan tidak dapat dikonfirmasi",
-			})
-		case errors.Is(err, errConfirmPaymentNotPending):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Pembayaran tidak berstatus pending",
-			})
-		case errors.Is(err, errConfirmPaymentMethodInvalid):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Metode pembayaran hanya boleh cash atau transfer untuk konfirmasi offline",
-			})
-		case errors.Is(err, errConfirmOrderItemsEmpty):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Order tidak memiliki item tiket",
-			})
-		case errors.Is(err, errConfirmOrderItemInvalidQty):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Quantity setiap item tiket harus lebih dari nol",
-			})
-		case errors.Is(err, errOrderDifferentEvents):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Seluruh item order harus berasal dari event yang sama",
-			})
-		case errors.Is(err, errConfirmTicketsAlreadyIssued):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Tiket untuk pesanan ini sudah pernah diterbitkan",
-			})
-		case errors.Is(err, errConfirmDuplicateTicketCode), isUniqueConstraintError(err):
-			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
-				Message: "Terjadi konflik kode atau token tiket, silakan coba lagi",
-			})
-		default:
-			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-				Message: "Gagal mengonfirmasi pembayaran dan menerbitkan tiket",
-			})
-		}
+		return respondConfirmOfflinePaymentError(c, err)
 	}
 
 	return c.Status(fiber.StatusOK).JSON(confirmOfflinePaymentResponse{
@@ -912,4 +862,73 @@ func ConfirmOfflineOrderPayment(c *fiber.Ctx) error {
 			TotalTiket:    totalTiket,
 		},
 	})
+}
+
+func respondConfirmOfflinePaymentError(c *fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, errConfirmOrderNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Order tidak ditemukan",
+		})
+	case errors.Is(err, errConfirmPaymentNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Data pembayaran order tidak ditemukan",
+		})
+	case errors.Is(err, errOrderTicketNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Tiket event pada order tidak ditemukan",
+		})
+	case errors.Is(err, errOrderEventNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Konser tidak ditemukan",
+		})
+	case errors.Is(err, errConfirmOrderNotOffline):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Hanya order offline yang dapat dikonfirmasi melalui endpoint ini",
+		})
+	case errors.Is(err, errConfirmOrderNotPending):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Order tidak berstatus pending dan tidak dapat dikonfirmasi",
+		})
+	case errors.Is(err, errConfirmPaymentNotPending):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Pembayaran tidak berstatus pending",
+		})
+	case errors.Is(err, errConfirmPaymentMethodInvalid):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Metode pembayaran hanya boleh cash atau transfer untuk konfirmasi offline",
+		})
+	case errors.Is(err, errPaymentEventCancelled):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Pembayaran tidak dapat dikonfirmasi karena event sudah dibatalkan",
+		})
+	case errors.Is(err, errPaymentEventDraft):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Pembayaran tidak dapat dikonfirmasi karena event masih berstatus draft",
+		})
+	case errors.Is(err, errConfirmOrderItemsEmpty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Order tidak memiliki item tiket",
+		})
+	case errors.Is(err, errConfirmOrderItemInvalidQty):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Quantity setiap item tiket harus lebih dari nol",
+		})
+	case errors.Is(err, errOrderDifferentEvents):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Seluruh item order harus berasal dari event yang sama",
+		})
+	case errors.Is(err, errConfirmTicketsAlreadyIssued):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Tiket untuk pesanan ini sudah pernah diterbitkan",
+		})
+	case errors.Is(err, errConfirmDuplicateTicketCode), isUniqueConstraintError(err):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Terjadi konflik kode atau token tiket, silakan coba lagi",
+		})
+	default:
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengonfirmasi pembayaran dan menerbitkan tiket",
+		})
+	}
 }

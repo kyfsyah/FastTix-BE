@@ -754,6 +754,7 @@ type stubConfirmPaymentDBState struct {
 
 	eventExists bool
 	eventID     int64
+	eventStatus string
 	eventOrgID  *int64
 
 	memberExists bool
@@ -948,9 +949,13 @@ func (c *stubConfirmPaymentConn) QueryContext(_ context.Context, query string, a
 		if c.state.eventOrgID != nil {
 			orgVal = *c.state.eventOrgID
 		}
+		evStatus := c.state.eventStatus
+		if evStatus == "" {
+			evStatus = "ongoing"
+		}
 		return &stubGenericRows{
 			cols: []string{"id", "nama_konser", "status", "penjualan_dibuka", "organizer_id", "category_id", "created_at", "updated_at"},
-			rows: [][]driver.Value{{evID, "Konser Offline FastTix", "ongoing", true, orgVal, int64(1), time.Now(), time.Now()}},
+			rows: [][]driver.Value{{evID, "Konser Offline FastTix", evStatus, true, orgVal, int64(1), time.Now(), time.Now()}},
 		}, nil
 	}
 	if strings.Contains(qLower, `from "organizer_members"`) {
@@ -1544,5 +1549,57 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("cancelled and draft events reject offline payment confirmation without issuing tickets or modifying quota", func(t *testing.T) {
+		for _, evStatus := range []string{"cancelled", "draft"} {
+			t.Run("event_"+evStatus+"_rejected_409", func(t *testing.T) {
+				st := baseState()
+				st.eventStatus = evStatus
+				setupStubConfirmPaymentDB(t, st)
+
+				app := newActorApp(50, "organizer")
+				req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", strings.NewReader(`{"notes":"Konfirmasi loket"}`))
+				req.Header.Set("Content-Type", "application/json")
+				resp, _ := app.Test(req)
+				bodyBytes, _ := io.ReadAll(resp.Body)
+
+				if resp.StatusCode != fiber.StatusConflict {
+					t.Fatalf("[%s] status = %d, expected 409 Conflict, body = %s", evStatus, resp.StatusCode, string(bodyBytes))
+				}
+				if st.paymentUpdated != 0 || st.orderUpdated != 0 {
+					t.Errorf("[%s] expected paymentUpdated=0 orderUpdated=0, got payment=%d order=%d", evStatus, st.paymentUpdated, st.orderUpdated)
+				}
+				if st.commitCount != 0 {
+					t.Errorf("[%s] expected commitCount=0, got %d", evStatus, st.commitCount)
+				}
+				if len(st.insertedTickets) != 0 {
+					t.Errorf("[%s] expected 0 issued tickets, got %d", evStatus, len(st.insertedTickets))
+				}
+				if st.terjualUpdated != 0 {
+					t.Errorf("[%s] expected terjualUpdated=0, got %d", evStatus, st.terjualUpdated)
+				}
+				if st.ticketsMap[7].kuota != 10 || st.ticketsMap[7].terjual != 2 || st.ticketsMap[9].kuota != 10 || st.ticketsMap[9].terjual != 3 {
+					t.Errorf("[%s] ticket quota/terjual changed unexpectedly: t7=%+v t9=%+v", evStatus, st.ticketsMap[7], st.ticketsMap[9])
+				}
+			})
+		}
+
+		t.Run("active upcoming event succeeds offline confirmation", func(t *testing.T) {
+			st := baseState()
+			st.eventStatus = "upcoming"
+			setupStubConfirmPaymentDB(t, st)
+
+			app := newActorApp(50, "organizer")
+			req := httptest.NewRequest(http.MethodPost, "/api/organizer/orders/2/confirm-payment", nil)
+			resp, _ := app.Test(req)
+			if resp.StatusCode != fiber.StatusOK {
+				b, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, expected 200 OK, body = %s", resp.StatusCode, string(b))
+			}
+			if st.orderUpdated != 1 || st.paymentUpdated != 1 || len(st.insertedTickets) != 5 {
+				t.Errorf("unexpected confirm state on upcoming event: ord=%d pay=%d tickets=%d", st.orderUpdated, st.paymentUpdated, len(st.insertedTickets))
+			}
+		})
 	})
 }

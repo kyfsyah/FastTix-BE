@@ -132,11 +132,42 @@ func applyMidtransMetadataUpdates(updates map[string]interface{}, req *midtransN
 	}
 }
 
+func recordLateSettlementAnomalyInTx(
+	tx *gorm.DB,
+	lockedPayment *models.Payment,
+	paymentStatus string,
+	req *midtransNotificationRequest,
+	trxStatus string,
+	nowUTC time.Time,
+	anomalyNote string,
+	respData *midtransWebhookData,
+) error {
+	settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+	updates := map[string]interface{}{
+		"settlement_time": settledAt,
+		"notes":           anomalyNote,
+	}
+	if paymentStatus == "pending" {
+		updates["status"] = "rejected"
+		respData.PaymentStatus = "rejected"
+	}
+	applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+	return tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error
+}
+
 func respondMidtransWebhookError(c *fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, errWebhookPaymentNotFound), errors.Is(err, errWebhookOrderNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
 			Message: "Data pembayaran tidak ditemukan",
+		})
+	case errors.Is(err, errOrderTicketNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Tiket event pada order tidak ditemukan",
+		})
+	case errors.Is(err, errOrderEventNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Konser tidak ditemukan",
 		})
 	case errors.Is(err, errWebhookAmountMismatch):
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
@@ -153,6 +184,10 @@ func respondMidtransWebhookError(c *fiber.Ctx, err error) error {
 	case errors.Is(err, errConfirmOrderItemInvalidQty):
 		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 			Message: "Quantity setiap item tiket tidak valid",
+		})
+	case errors.Is(err, errOrderDifferentEvents):
+		return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+			Message: "Seluruh item order harus berasal dari event yang sama",
 		})
 	default:
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -320,18 +355,8 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 			}
 
 			if orderStatus == "expired" || orderStatus == "cancelled" {
-				settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
 				anomalyNote := fmt.Sprintf("Pembayaran sukses terlambat (%s) diterima saat order berstatus %s; perlu tindak lanjut refund manual", trxStatus, orderStatus)
-				updates := map[string]interface{}{
-					"settlement_time": settledAt,
-					"notes":           anomalyNote,
-				}
-				if paymentStatus == "pending" {
-					updates["status"] = "rejected"
-					respData.PaymentStatus = "rejected"
-				}
-				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
-				if err := tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error; err != nil {
+				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, req, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
 					return err
 				}
 				log.Printf("[MIDTRANS WEBHOOK ANOMALY] pembayaran berhasil terlambat order_id=%d payment_id=%d order_status=%s midtrans_order_id=%s trx_status=%s",
@@ -342,6 +367,26 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 
 			if orderStatus != "pending" {
 				log.Printf("[MIDTRANS WEBHOOK WARN] status order tidak valid untuk verifikasi order_id=%d order_status=%s", lockedOrder.ID, orderStatus)
+				return nil
+			}
+
+			var orderItems []models.OrderItem
+			if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&orderItems).Error; err != nil {
+				return err
+			}
+
+			orderEvent, err := resolveOrderEvent(tx, orderItems)
+			if err != nil {
+				return err
+			}
+			if eventStatus, eventErr := validateEventStatusForPaymentCompletion(orderEvent); eventErr != nil {
+				anomalyNote := fmt.Sprintf("Pembayaran sukses terlambat (%s) diterima saat event berstatus %s; perlu tindak lanjut refund manual", trxStatus, eventStatus)
+				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, req, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
+					return err
+				}
+				log.Printf("[MIDTRANS WEBHOOK ANOMALY] pembayaran berhasil terlambat saat event=%s order_id=%d payment_id=%d midtrans_order_id=%s trx_status=%s",
+					eventStatus, lockedOrder.ID, lockedPayment.ID, req.OrderID, trxStatus)
+				respMessage = "Notifikasi diterima: event dibatalkan atau masih draft, tiket tidak diterbitkan"
 				return nil
 			}
 
@@ -392,11 +437,6 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 			}
 			if orderRes.RowsAffected != 1 {
 				return errWebhookOrderStateChange
-			}
-
-			var orderItems []models.OrderItem
-			if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&orderItems).Error; err != nil {
-				return err
 			}
 
 			issuedCount, err := issueOrderTicketsIdempotentInTx(tx, orderItems, nowUTC)

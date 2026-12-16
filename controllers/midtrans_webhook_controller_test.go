@@ -44,6 +44,7 @@ type stubWebhookDBState struct {
 	txMu               sync.Mutex
 	orders             map[int64]stubPayOrderRow
 	orderItems         []stubPayOrderItemRow
+	eventStatus        string
 	payments           map[int64]stubPayPaymentRow
 	tickets            []stubWebhookTicketRow
 	nextTicketID       int64
@@ -58,6 +59,7 @@ type stubWebhookDBState struct {
 func newStubWebhookDBState() *stubWebhookDBState {
 	return &stubWebhookDBState{
 		orders:       make(map[int64]stubPayOrderRow),
+		eventStatus:  "ongoing",
 		payments:     make(map[int64]stubPayPaymentRow),
 		nextTicketID: 1,
 	}
@@ -479,6 +481,40 @@ func (c *stubWebhookConn) QueryContext(_ context.Context, query string, args []d
 		return &stubGenericRows{
 			cols: []string{"id", "order_id", "event_ticket_id", "nama_tiket", "harga", "quantity", "subtotal", "created_at"},
 			rows: rows,
+		}, nil
+	}
+
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		var rows [][]driver.Value
+		seen := make(map[int64]bool)
+		for _, a := range args {
+			if ticketID, ok := a.Value.(int64); ok && !seen[ticketID] {
+				seen[ticketID] = true
+				rows = append(rows, []driver.Value{
+					ticketID, int64(7), int64(1), int64(4), int64(150000), int64(100), int64(3), time.Now(), time.Now(),
+				})
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "event_id", "kategori_id", "venue_area_id", "harga", "kuota", "terjual", "created_at", "updated_at"},
+			rows: rows,
+		}, nil
+	}
+
+	if strings.Contains(qLower, `from "events"`) {
+		evID := int64(7)
+		if len(args) >= 1 {
+			if id, ok := args[0].Value.(int64); ok && id > 0 {
+				evID = id
+			}
+		}
+		evStatus := c.state.eventStatus
+		if evStatus == "" {
+			evStatus = "ongoing"
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "nama_konser", "status", "penjualan_dibuka", "category_id", "created_at", "updated_at"},
+			rows: [][]driver.Value{{evID, "Konser FastTix", evStatus, true, int64(1), time.Now(), time.Now()}},
 		}, nil
 	}
 
@@ -923,6 +959,67 @@ func TestHandleMidtransNotification_AllScenarios(t *testing.T) {
 		if state.payments[160].status != "pending" || state.orders[16].status != "pending" || len(state.tickets) != 0 {
 			t.Errorf("unknown status must not verify payment, pay order, or issue tickets: pay=%q ord=%q tickets=%d",
 				state.payments[160].status, state.orders[16].status, len(state.tickets))
+		}
+	})
+
+	t.Run("17. settlement webhook on cancelled or draft event issues zero tickets, records manual refund anomaly, and stays idempotent on duplicate", func(t *testing.T) {
+		setupWebhookEnv(t)
+		app := newWebhookApp()
+
+		for idx, evStatus := range []string{"cancelled", "draft"} {
+			orderID := int64(170 + idx)
+			payID := int64(1700 + idx)
+			midID := fmt.Sprintf("FTX-20261215-EV-%s", strings.ToUpper(evStatus))
+			state := seedPendingOrderAndPayment(orderID, payID, midID, 315000, "pending", "pending")
+			state.eventStatus = evStatus
+			setupStubWebhookDB(t, state)
+
+			body := buildSignedMidtransWebhookPayload(t, midID, "200", "315000.00", "settlement", "accept", "trx-ev-"+evStatus, "qris", "2026-12-15 21:30:00", sigSecret)
+
+			// Notifikasi pertama
+			req1 := httptest.NewRequest(http.MethodPost, "/api/payments/midtrans/notification", strings.NewReader(body))
+			req1.Header.Set("Content-Type", "application/json")
+			resp1, _ := app.Test(req1)
+			if resp1.StatusCode != fiber.StatusOK {
+				b1, _ := io.ReadAll(resp1.Body)
+				t.Fatalf("[%s] first webhook status = %d, expected 200, body = %s", evStatus, resp1.StatusCode, string(b1))
+			}
+
+			ord := state.orders[orderID]
+			pay := state.payments[payID]
+			if ord.status == "paid" || ord.paidAt != nil {
+				t.Errorf("[%s] order must NOT become paid when event is %s, got status=%q paidAt=%v", evStatus, evStatus, ord.status, ord.paidAt)
+			}
+			if pay.status != "rejected" || pay.verifiedAt != nil || pay.settlementTime == nil {
+				t.Errorf("[%s] expected rejected payment anomaly without verification, got pay=%+v", evStatus, pay)
+			}
+			if pay.notes == nil || !strings.Contains(*pay.notes, "refund manual") || !strings.Contains(*pay.notes, evStatus) {
+				t.Errorf("[%s] expected manual refund anomaly note referencing event status, got %v", evStatus, pay.notes)
+			}
+			if len(state.tickets) != 0 {
+				t.Fatalf("[%s] expected 0 tickets issued, got %d", evStatus, len(state.tickets))
+			}
+
+			// Notifikasi duplikat tidak boleh menerbitkan tiket atau mengubah order menjadi paid
+			req2 := httptest.NewRequest(http.MethodPost, "/api/payments/midtrans/notification", strings.NewReader(body))
+			req2.Header.Set("Content-Type", "application/json")
+			resp2, _ := app.Test(req2)
+			if resp2.StatusCode != fiber.StatusOK {
+				b2, _ := io.ReadAll(resp2.Body)
+				t.Fatalf("[%s] duplicate webhook status = %d, expected 200, body = %s", evStatus, resp2.StatusCode, string(b2))
+			}
+
+			ordDup := state.orders[orderID]
+			payDup := state.payments[payID]
+			if ordDup.status == "paid" || ordDup.paidAt != nil || payDup.status != "rejected" {
+				t.Errorf("[%s] duplicate webhook corrupted state: ord=%q pay=%q", evStatus, ordDup.status, payDup.status)
+			}
+			if payDup.notes == nil || !strings.Contains(*payDup.notes, "refund manual") {
+				t.Errorf("[%s] duplicate webhook must preserve manual refund anomaly note, got %v", evStatus, payDup.notes)
+			}
+			if len(state.tickets) != 0 {
+				t.Errorf("[%s] duplicate webhook must issue 0 tickets, got %d", evStatus, len(state.tickets))
+			}
 		}
 	})
 }
