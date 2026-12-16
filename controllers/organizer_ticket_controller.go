@@ -25,6 +25,7 @@ var (
 	errCheckInTicketCancelled    = errors.New("tiket sudah dibatalkan")
 	errCheckInTicketAlreadyUsed  = errors.New("tiket sudah digunakan")
 	errCheckInTicketNotValid     = errors.New("status tiket tidak valid untuk check-in")
+	errCheckInTicketRefundActive = errors.New("tiket sedang dalam proses refund atau sudah terkait refund aktif")
 
 	checkInNowFunc = func() time.Time { return time.Now().UTC() }
 )
@@ -41,6 +42,9 @@ type checkInTicketData struct {
 	UsedAt      time.Time `json:"used_at"`
 	NamaPemesan string    `json:"nama_pemesan"`
 	NamaTiket   string    `json:"nama_tiket,omitempty"`
+	VenueSeatID *int64    `json:"venue_seat_id,omitempty"`
+	NomorKursi  *string   `json:"nomor_kursi,omitempty"`
+	BarisKursi  *string   `json:"baris_kursi,omitempty"`
 	NamaKonser  string    `json:"nama_konser"`
 	EventID     int       `json:"event_id"`
 }
@@ -73,6 +77,15 @@ func loadTicketCheckInContext(db *gorm.DB, qrToken string, lockTicketRow bool) (
 			return nil, errCheckInTicketNotFound
 		}
 		return nil, err
+	}
+	if ticket.VenueSeatID != nil {
+		var seat models.VenueSeat
+		if err := db.Select("id, venue_area_id, nomor_kursi, baris").
+			First(&seat, *ticket.VenueSeatID).Error; err == nil {
+			ticket.VenueSeat = &seat
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 	}
 
 	var orderItem models.OrderItem
@@ -215,6 +228,17 @@ func CheckInTicket(c *fiber.Ctx) error {
 			return errCheckInTicketNotValid
 		}
 
+		// Cegah check-in jika tiket masih memiliki refund_items berstatus active (transaksi dikunci via FOR UPDATE pada tickets).
+		var activeRefundCount int64
+		if err := tx.Model(&models.RefundItem{}).
+			Where("ticket_id = ? AND status = ?", txCtx.Ticket.ID, "active").
+			Count(&activeRefundCount).Error; err != nil {
+			return err
+		}
+		if activeRefundCount > 0 {
+			return errCheckInTicketRefundActive
+		}
+
 		nowUTC := checkInNowFunc()
 		updateRes := tx.Model(&models.Ticket{}).
 			Where("id = ? AND status = ? AND used_at IS NULL", txCtx.Ticket.ID, "valid").
@@ -230,6 +254,13 @@ func CheckInTicket(c *fiber.Ctx) error {
 			return errCheckInTicketAlreadyUsed
 		}
 
+		var nomorKursi *string
+		var barisKursi *string
+		if txCtx.Ticket.VenueSeat != nil {
+			nomorKursi = &txCtx.Ticket.VenueSeat.NomorKursi
+			barisKursi = txCtx.Ticket.VenueSeat.Baris
+		}
+
 		respData = checkInTicketData{
 			TicketID:    txCtx.Ticket.ID,
 			KodeTiket:   txCtx.Ticket.KodeTiket,
@@ -237,6 +268,9 @@ func CheckInTicket(c *fiber.Ctx) error {
 			UsedAt:      nowUTC,
 			NamaPemesan: txCtx.Order.NamaPemesan,
 			NamaTiket:   txCtx.OrderItem.NamaTiket,
+			VenueSeatID: txCtx.Ticket.VenueSeatID,
+			NomorKursi:  nomorKursi,
+			BarisKursi:  barisKursi,
 			NamaKonser:  txCtx.Event.NamaKonser,
 			EventID:     txCtx.Event.ID,
 		}
@@ -272,6 +306,10 @@ func CheckInTicket(c *fiber.Ctx) error {
 		case errors.Is(err, errCheckInTicketNotValid):
 			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
 				Message: "Status tiket tidak valid untuk check-in",
+			})
+		case errors.Is(err, errCheckInTicketRefundActive):
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Tiket sedang dalam proses refund atau sudah terkait refund aktif",
 			})
 		default:
 			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{

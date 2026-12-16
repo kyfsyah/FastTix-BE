@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"fasttix-backend/config"
@@ -523,6 +525,10 @@ func resolveOrderEvent(db *gorm.DB, orderItems []models.OrderItem) (*models.Even
 }
 
 func buildTicketsForOrderItems(orderItems []models.OrderItem, issuedAt time.Time) ([]models.Ticket, error) {
+	return buildTicketsForOrderItemsWithSeats(orderItems, issuedAt, nil)
+}
+
+func buildTicketsForOrderItemsWithSeats(orderItems []models.OrderItem, issuedAt time.Time, seatQueues map[int64][]int64) ([]models.Ticket, error) {
 	var totalCountInt64 int64
 	for _, item := range orderItems {
 		if item.Quantity <= 0 {
@@ -577,9 +583,19 @@ func buildTicketsForOrderItems(orderItems []models.OrderItem, issuedAt time.Time
 				return nil, errConfirmDuplicateTicketCode
 			}
 
+			var seatIDPtr *int64
+			if seatQueues != nil {
+				if queue := seatQueues[item.EventTicketID]; len(queue) > 0 {
+					sid := queue[0]
+					seatQueues[item.EventTicketID] = queue[1:]
+					seatIDPtr = &sid
+				}
+			}
+
 			issuedAtCopy := issuedAt
 			tickets = append(tickets, models.Ticket{
 				OrderItemID: item.ID,
+				VenueSeatID: seatIDPtr,
 				KodeTiket:   kode,
 				QRToken:     qrToken,
 				Status:      "valid",
@@ -589,6 +605,203 @@ func buildTicketsForOrderItems(orderItems []models.OrderItem, issuedAt time.Time
 	}
 
 	return tickets, nil
+}
+
+func splitNaturalChunks(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var chunks []string
+	var cur strings.Builder
+	curIsDigit := unicode.IsDigit(rune(s[0]))
+	for _, r := range s {
+		isDigit := unicode.IsDigit(r)
+		if isDigit != curIsDigit {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+			curIsDigit = isDigit
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+func compareNaturalStrings(a, b string) int {
+	ac := splitNaturalChunks(strings.ToLower(strings.TrimSpace(a)))
+	bc := splitNaturalChunks(strings.ToLower(strings.TrimSpace(b)))
+	n := len(ac)
+	if len(bc) < n {
+		n = len(bc)
+	}
+	for i := 0; i < n; i++ {
+		if ac[i] == bc[i] {
+			continue
+		}
+		an, aErr := strconv.Atoi(ac[i])
+		bn, bErr := strconv.Atoi(bc[i])
+		if aErr == nil && bErr == nil {
+			if an < bn {
+				return -1
+			}
+			if an > bn {
+				return 1
+			}
+		}
+		if ac[i] < bc[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(ac) < len(bc) {
+		return -1
+	}
+	if len(ac) > len(bc) {
+		return 1
+	}
+	return 0
+}
+
+func compareVenueSeatsNatural(a, b models.VenueSeat) bool {
+	barisA := ""
+	if a.Baris != nil {
+		barisA = strings.TrimSpace(*a.Baris)
+	}
+	barisB := ""
+	if b.Baris != nil {
+		barisB = strings.TrimSpace(*b.Baris)
+	}
+	if (barisA == "") != (barisB == "") {
+		return barisA != ""
+	}
+	if cmp := compareNaturalStrings(barisA, barisB); cmp != 0 {
+		return cmp < 0
+	}
+	if cmp := compareNaturalStrings(a.NomorKursi, b.NomorKursi); cmp != 0 {
+		return cmp < 0
+	}
+	return a.ID < b.ID
+}
+
+// allocateAutoSeatsInTx mengunci event_tickets terkait dan memilih kursi tersedia secara berurutan
+// dari venue_seats untuk area bertipe seating. Jika venue_seats belum terisi/habis atau area standing,
+// tiket tetap diterbitkan tanpa seat_id agar transaksi lunas tidak gagal.
+func allocateAutoSeatsInTx(tx *gorm.DB, orderItems []models.OrderItem) (map[int64][]int64, error) {
+	if tx == nil || len(orderItems) == 0 {
+		return nil, nil
+	}
+
+	neededByEventTicket := make(map[int64]int)
+	eventTicketIDSet := make(map[int64]bool)
+	eventTicketIDs := make([]int64, 0, len(orderItems))
+	for _, item := range orderItems {
+		if item.EventTicketID <= 0 || item.Quantity <= 0 {
+			continue
+		}
+		neededByEventTicket[item.EventTicketID] += item.Quantity
+		if !eventTicketIDSet[item.EventTicketID] {
+			eventTicketIDSet[item.EventTicketID] = true
+			eventTicketIDs = append(eventTicketIDs, item.EventTicketID)
+		}
+	}
+	if len(eventTicketIDs) == 0 {
+		return nil, nil
+	}
+	sort.Slice(eventTicketIDs, func(i, j int) bool { return eventTicketIDs[i] < eventTicketIDs[j] })
+
+	var eventTickets []models.EventTicket
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id IN ?", eventTicketIDs).
+		Order("id ASC").
+		Find(&eventTickets).Error; err != nil {
+		return nil, err
+	}
+	if len(eventTickets) == 0 {
+		return nil, nil
+	}
+
+	areaIDSet := make(map[int64]bool, len(eventTickets))
+	areaIDs := make([]int64, 0, len(eventTickets))
+	for _, et := range eventTickets {
+		if et.VenueAreaID > 0 && !areaIDSet[et.VenueAreaID] {
+			areaIDSet[et.VenueAreaID] = true
+			areaIDs = append(areaIDs, et.VenueAreaID)
+		}
+	}
+	if len(areaIDs) == 0 {
+		return nil, nil
+	}
+
+	var venueAreas []models.VenueArea
+	if err := tx.Where("id IN ?", areaIDs).Find(&venueAreas).Error; err != nil {
+		return nil, err
+	}
+	areasByID := make(map[int64]models.VenueArea, len(venueAreas))
+	for _, area := range venueAreas {
+		areasByID[area.ID] = area
+	}
+
+	seatQueues := make(map[int64][]int64)
+	for _, et := range eventTickets {
+		area, ok := areasByID[et.VenueAreaID]
+		if !ok || strings.ToLower(strings.TrimSpace(area.Tipe)) != "seating" {
+			continue
+		}
+		needed := neededByEventTicket[int64(et.ID)]
+		if needed <= 0 {
+			continue
+		}
+
+		var areaSeats []models.VenueSeat
+		if err := tx.Where("venue_area_id = ?", et.VenueAreaID).
+			Order("id ASC").
+			Find(&areaSeats).Error; err != nil {
+			return nil, err
+		}
+		if len(areaSeats) == 0 {
+			continue
+		}
+
+		var occupiedSeatIDs []int64
+		if err := tx.Model(&models.Ticket{}).
+			Joins("JOIN order_items ON order_items.id = tickets.order_item_id").
+			Where("order_items.event_ticket_id = ? AND tickets.venue_seat_id IS NOT NULL AND tickets.status <> ?", int64(et.ID), "cancelled").
+			Pluck("tickets.venue_seat_id", &occupiedSeatIDs).Error; err != nil {
+			return nil, err
+		}
+		occupied := make(map[int64]bool, len(occupiedSeatIDs))
+		for _, sid := range occupiedSeatIDs {
+			occupied[sid] = true
+		}
+
+		available := make([]models.VenueSeat, 0, len(areaSeats))
+		for _, s := range areaSeats {
+			if !occupied[s.ID] {
+				available = append(available, s)
+			}
+		}
+		if len(available) == 0 {
+			continue
+		}
+
+		sort.Slice(available, func(i, j int) bool {
+			return compareVenueSeatsNatural(available[i], available[j])
+		})
+
+		take := needed
+		if len(available) < take {
+			take = len(available)
+		}
+		assignedIDs := make([]int64, take)
+		for i := 0; i < take; i++ {
+			assignedIDs[i] = available[i].ID
+		}
+		seatQueues[int64(et.ID)] = assignedIDs
+	}
+
+	return seatQueues, nil
 }
 
 func hasExistingOrderTicketsInTx(tx *gorm.DB, orderItems []models.OrderItem) (bool, error) {
@@ -611,7 +824,11 @@ func hasExistingOrderTicketsInTx(tx *gorm.DB, orderItems []models.OrderItem) (bo
 }
 
 func createOrderTicketsInTx(tx *gorm.DB, orderItems []models.OrderItem, issuedAt time.Time) (int, error) {
-	ticketsToCreate, err := buildTicketsForOrderItems(orderItems, issuedAt)
+	seatQueues, err := allocateAutoSeatsInTx(tx, orderItems)
+	if err != nil {
+		return 0, err
+	}
+	ticketsToCreate, err := buildTicketsForOrderItemsWithSeats(orderItems, issuedAt, seatQueues)
 	if err != nil {
 		return 0, err
 	}

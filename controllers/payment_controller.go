@@ -611,3 +611,193 @@ func CreateOrderPayment(c *fiber.Ctx) error {
 		"Transaksi pembayaran Snap berhasil dibuat",
 	))
 }
+
+func selectMidtransPaymentForSync(payments []models.Payment) *models.Payment {
+	var fallback *models.Payment
+	for i := range payments {
+		p := &payments[i]
+		if strings.ToLower(strings.TrimSpace(p.MetodePembayaran)) != midtransPaymentMethod {
+			continue
+		}
+		if p.MidtransOrderID == nil || strings.TrimSpace(*p.MidtransOrderID) == "" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(p.Status)) == "pending" {
+			return p
+		}
+		if fallback == nil {
+			fallback = p
+		}
+	}
+	return fallback
+}
+
+// SyncOrderPayment - POST /api/orders/:id/sync-payment (Protected, customer pemilik order)
+// Memeriksa status transaksi langsung ke Midtrans Core API dan memproses verifikasi + penerbitan tiket
+// apabila pembayaran sudah selesai di Midtrans (berguna saat webhook belum tiba atau di localhost).
+func SyncOrderPayment(c *fiber.Ctx) error {
+	customerID, statusCode, errMsg := requireCustomerOrderAuth(c)
+	if statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	orderID, err := parseOrderIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	unlockOrder := acquireOrderPayLock(orderID)
+	defer unlockOrder()
+
+	ctx := c.UserContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db := config.DB.WithContext(ctx)
+
+	var order models.Order
+	if err := db.
+		Where("id = ? AND user_id = ?", orderID, customerID).
+		First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return respondPayOrderError(c, errPayOrderNotFound)
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data order",
+		})
+	}
+
+	salesChannel := strings.ToLower(strings.TrimSpace(order.SalesChannel))
+	if salesChannel == "" {
+		salesChannel = "online"
+	}
+	if salesChannel != "online" {
+		return respondPayOrderError(c, errPayOrderNotOnline)
+	}
+
+	var payments []models.Payment
+	if err := db.Where("order_id = ?", order.ID).
+		Order("id DESC").
+		Find(&payments).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memeriksa riwayat pembayaran order",
+		})
+	}
+
+	targetPayment := selectMidtransPaymentForSync(payments)
+	orderStatus := strings.ToLower(strings.TrimSpace(order.Status))
+
+	if orderStatus == "paid" {
+		var issuedCount int64
+		_ = db.Table("tickets").
+			Joins("JOIN order_items ON order_items.id = tickets.order_item_id").
+			Where("order_items.order_id = ?", order.ID).
+			Count(&issuedCount).Error
+
+		midID := ""
+		trxStatus := "settlement"
+		payStatus := "verified"
+		if targetPayment != nil {
+			if targetPayment.MidtransOrderID != nil {
+				midID = strings.TrimSpace(*targetPayment.MidtransOrderID)
+			}
+			if targetPayment.TransactionStatus != nil && strings.TrimSpace(*targetPayment.TransactionStatus) != "" {
+				trxStatus = strings.TrimSpace(*targetPayment.TransactionStatus)
+			}
+			if strings.TrimSpace(targetPayment.Status) != "" {
+				payStatus = strings.TrimSpace(targetPayment.Status)
+			}
+		}
+
+		return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+			Message: "Order sudah berstatus paid",
+			Data: &midtransWebhookData{
+				MidtransOrderID: midID,
+				OrderID:         order.ID,
+				OrderStatus:     "paid",
+				PaymentID: func() int64 {
+					if targetPayment != nil {
+						return targetPayment.ID
+					}
+					return 0
+				}(),
+				PaymentStatus:     payStatus,
+				TransactionStatus: trxStatus,
+				TotalTiket:        int(issuedCount),
+			},
+		})
+	}
+
+	if targetPayment == nil || targetPayment.MidtransOrderID == nil || strings.TrimSpace(*targetPayment.MidtransOrderID) == "" {
+		return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+			Message: "Belum ada transaksi pembayaran Midtrans untuk order ini",
+			Data: &midtransWebhookData{
+				OrderID:           order.ID,
+				OrderStatus:       orderStatus,
+				PaymentStatus:     orderStatus,
+				TransactionStatus: "pending",
+			},
+		})
+	}
+
+	targetMidtransOrderID := strings.TrimSpace(*targetPayment.MidtransOrderID)
+
+	midtransCfg, err := loadMidtransConfigFunc()
+	if err != nil {
+		log.Printf("[PAYMENT SYNC ERROR] konfigurasi Midtrans tidak valid: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan pembayaran belum dikonfigurasi dengan benar",
+		})
+	}
+
+	statusResp, err := midtransCfg.GetTransactionStatus(ctx, targetMidtransOrderID)
+	if err != nil {
+		if errors.Is(err, config.ErrMidtransTransactionNotFound) {
+			return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+				Message: "Menunggu pilihan metode pembayaran di Midtrans",
+				Data: &midtransWebhookData{
+					MidtransOrderID:   targetMidtransOrderID,
+					OrderID:           order.ID,
+					OrderStatus:       orderStatus,
+					PaymentID:         targetPayment.ID,
+					PaymentStatus:     strings.ToLower(strings.TrimSpace(targetPayment.Status)),
+					TransactionStatus: "pending",
+				},
+			})
+		}
+		log.Printf("[PAYMENT SYNC ERROR] gagal memeriksa status Midtrans order_id=%d: %v", order.ID, err)
+		return c.Status(fiber.StatusBadGateway).JSON(models.ErrorResponse{
+			Message: "Gagal memeriksa status pembayaran ke Midtrans",
+		})
+	}
+
+	respMessage, respData, err := processMidtransStatusUpdate(db, midtransStatusInput{
+		MidtransOrderID:   targetMidtransOrderID,
+		GrossAmountRaw:    statusResp.GrossAmount,
+		HasGrossAmount:    strings.TrimSpace(statusResp.GrossAmount) != "",
+		TransactionStatus: statusResp.TransactionStatus,
+		FraudStatus:       statusResp.FraudStatus,
+		TransactionID:     statusResp.TransactionID,
+		PaymentType:       statusResp.PaymentType,
+		SettlementTime:    statusResp.SettlementTime,
+		TransactionTime:   statusResp.TransactionTime,
+	}, nil)
+	if err != nil {
+		return respondMidtransWebhookError(c, err)
+	}
+
+	return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+		Message: respMessage,
+		Data:    respData,
+	})
+}

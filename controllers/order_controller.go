@@ -87,6 +87,10 @@ type customerOrderTicketDTO struct {
 	IssuedAt    *time.Time `json:"issued_at,omitempty"`
 	UsedAt      *time.Time `json:"used_at,omitempty"`
 	NamaTiket   string     `json:"nama_tiket"`
+	VenueSeatID *int64     `json:"venue_seat_id,omitempty"`
+	NomorKursi  *string    `json:"nomor_kursi,omitempty"`
+	BarisKursi  *string    `json:"baris_kursi,omitempty"`
+	TipeArea    string     `json:"tipe_area,omitempty"`
 }
 
 type customerOrderSummaryDTO struct {
@@ -572,6 +576,9 @@ func preloadCustomerOrderRelations(db *gorm.DB) *gorm.DB {
 		Preload("OrderItems.EventTicket", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, event_id, kategori_id, venue_area_id, harga")
 		}).
+		Preload("OrderItems.EventTicket.VenueArea", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, nama_area, tipe")
+		}).
 		Preload("OrderItems.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
 		}).
@@ -870,14 +877,21 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 	ticketDTOs := []customerOrderTicketDTO{}
 	if strings.EqualFold(strings.TrimSpace(order.Status), "paid") && len(order.OrderItems) > 0 {
 		itemNamesByID := make(map[int64]string, len(order.OrderItems))
+		itemAreaTypesByID := make(map[int64]string, len(order.OrderItems))
 		itemIDs := make([]int64, 0, len(order.OrderItems))
 		for _, item := range order.OrderItems {
 			itemIDs = append(itemIDs, item.ID)
 			itemNamesByID[item.ID] = item.NamaTiket
+			if item.EventTicket != nil && item.EventTicket.VenueArea != nil {
+				itemAreaTypesByID[item.ID] = item.EventTicket.VenueArea.Tipe
+			}
 		}
 
 		var tickets []models.Ticket
 		if err := db.Where("order_item_id IN ?", itemIDs).
+			Preload("VenueSeat", func(tx *gorm.DB) *gorm.DB {
+				return tx.Select("id, venue_area_id, nomor_kursi, baris")
+			}).
 			Order("id ASC").
 			Find(&tickets).Error; err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -887,6 +901,12 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 
 		ticketDTOs = make([]customerOrderTicketDTO, 0, len(tickets))
 		for _, tk := range tickets {
+			var nomorKursi *string
+			var barisKursi *string
+			if tk.VenueSeat != nil {
+				nomorKursi = &tk.VenueSeat.NomorKursi
+				barisKursi = tk.VenueSeat.Baris
+			}
 			ticketDTOs = append(ticketDTOs, customerOrderTicketDTO{
 				ID:          tk.ID,
 				OrderItemID: tk.OrderItemID,
@@ -896,6 +916,10 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 				IssuedAt:    tk.IssuedAt,
 				UsedAt:      tk.UsedAt,
 				NamaTiket:   itemNamesByID[tk.OrderItemID],
+				VenueSeatID: tk.VenueSeatID,
+				NomorKursi:  nomorKursi,
+				BarisKursi:  barisKursi,
+				TipeArea:    itemAreaTypesByID[tk.OrderItemID],
 			})
 		}
 	}

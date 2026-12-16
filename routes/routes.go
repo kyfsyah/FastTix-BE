@@ -112,6 +112,7 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/venue-areas/:areaId/seats", controllers.GetVenueSeats)
 	api.Get("/venue-seats/:id", controllers.GetVenueSeatByID)
 	api.Post("/venue-areas/:areaId/seats", middleware.Protected, middleware.AdminOnly, controllers.CreateVenueSeat)
+	api.Post("/venue-areas/:areaId/seats/bulk", middleware.Protected, middleware.AdminOnly, controllers.BulkCreateVenueSeats)
 	api.Put("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenueSeat)
 	api.Patch("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenueSeat)
 	api.Delete("/venue-seats/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueSeat)
@@ -142,6 +143,7 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/orders/:id/tickets", middleware.Protected, controllers.GetMyOrderTickets)
 	api.Post("/orders", middleware.Protected, controllers.CreateOrder)
 	api.Post("/orders/:id/pay", middleware.Protected, controllers.CreateOrderPayment)
+	api.Post("/orders/:id/sync-payment", middleware.Protected, controllers.SyncOrderPayment)
 
 	// Midtrans Webhook route (Public, diverifikasi menggunakan signature_key)
 	api.Post("/payments/midtrans/notification", controllers.HandleMidtransNotification)

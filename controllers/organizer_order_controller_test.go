@@ -1603,3 +1603,214 @@ func TestConfirmOfflineOrderPayment_WithStubDB(t *testing.T) {
 		})
 	})
 }
+
+type stubAutoSeatState struct {
+	eventTickets  map[int64]models.EventTicket
+	venueAreas    map[int64]models.VenueArea
+	seatsByArea   map[int64][]models.VenueSeat
+	occupiedByET  map[int64][]int64
+	pluckQueries  int
+	lockedTickets bool
+}
+
+type stubAutoSeatDriver struct {
+	state *stubAutoSeatState
+}
+
+func (d *stubAutoSeatDriver) Open(_ string) (driver.Conn, error) {
+	return &stubAutoSeatConn{state: d.state}, nil
+}
+
+type stubAutoSeatConn struct {
+	state *stubAutoSeatState
+}
+
+func (c *stubAutoSeatConn) Prepare(_ string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubAutoSeatConn) Close() error { return nil }
+func (c *stubAutoSeatConn) Begin() (driver.Tx, error) {
+	return &stubOrderTx{state: &stubOrderDBState{}}, nil
+}
+func (c *stubAutoSeatConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
+}
+
+func collectInt64Args(args []driver.NamedValue) []int64 {
+	ids := make([]int64, 0, len(args))
+	for _, a := range args {
+		if id, ok := extractInt64FromDriverValue(a.Value); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (c *stubAutoSeatConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &stubGenericRows{cols: []string{"version"}, rows: [][]driver.Value{{"PostgreSQL 15.0"}}}, nil
+	}
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		if strings.Contains(qLower, "for update") {
+			c.state.lockedTickets = true
+		}
+		var rows [][]driver.Value
+		for _, id := range collectInt64Args(args) {
+			if et, ok := c.state.eventTickets[id]; ok {
+				rows = append(rows, []driver.Value{int64(et.ID), int64(1), int64(1), et.VenueAreaID, int64(100000), int64(100), int64(0)})
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "event_id", "kategori_id", "venue_area_id", "harga", "kuota", "terjual"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "venue_areas"`) {
+		var rows [][]driver.Value
+		for _, id := range collectInt64Args(args) {
+			if area, ok := c.state.venueAreas[id]; ok {
+				rows = append(rows, []driver.Value{area.ID, area.VenueID, area.NamaArea, area.Tipe, int64(area.Kapasitas)})
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "venue_id", "nama_area", "tipe", "kapasitas"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "tickets"`) {
+		c.state.pluckQueries++
+		var etID int64
+		if ids := collectInt64Args(args); len(ids) > 0 {
+			etID = ids[0]
+		}
+		var rows [][]driver.Value
+		for _, sid := range c.state.occupiedByET[etID] {
+			rows = append(rows, []driver.Value{sid})
+		}
+		return &stubGenericRows{cols: []string{"venue_seat_id"}, rows: rows}, nil
+	}
+	if strings.Contains(qLower, `from "venue_seats"`) {
+		var areaID int64
+		if ids := collectInt64Args(args); len(ids) > 0 {
+			areaID = ids[0]
+		}
+		var rows [][]driver.Value
+		for _, s := range c.state.seatsByArea[areaID] {
+			var barisVal driver.Value
+			if s.Baris != nil {
+				barisVal = *s.Baris
+			}
+			rows = append(rows, []driver.Value{s.ID, s.VenueAreaID, s.NomorKursi, barisVal})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "venue_area_id", "nomor_kursi", "baris"},
+			rows: rows,
+		}, nil
+	}
+	return &stubGenericRows{cols: []string{"id"}}, nil
+}
+
+func TestAllocateAutoSeatsInTx_NaturalSortingAndFallbacks(t *testing.T) {
+	t.Run("compareNaturalStrings orders A1 < A2 < A10 < B1", func(t *testing.T) {
+		ordered := []string{"A1", "A2", "A10", "B1", "B2", "B10"}
+		for i := 0; i < len(ordered)-1; i++ {
+			if compareNaturalStrings(ordered[i], ordered[i+1]) >= 0 {
+				t.Errorf("expected %q < %q", ordered[i], ordered[i+1])
+			}
+			if compareNaturalStrings(ordered[i+1], ordered[i]) <= 0 {
+				t.Errorf("expected %q > %q", ordered[i+1], ordered[i])
+			}
+		}
+	})
+
+	rowA := "A"
+	rowB := "B"
+	state := &stubAutoSeatState{
+		eventTickets: map[int64]models.EventTicket{
+			41: {ID: 41, VenueAreaID: 4},
+			51: {ID: 51, VenueAreaID: 5},
+			61: {ID: 61, VenueAreaID: 6},
+		},
+		venueAreas: map[int64]models.VenueArea{
+			4: {ID: 4, VenueID: 1, NamaArea: "CAT 1", Tipe: "seating", Kapasitas: 100},
+			5: {ID: 5, VenueID: 1, NamaArea: "Festival", Tipe: "standing", Kapasitas: 300},
+			6: {ID: 6, VenueID: 1, NamaArea: "VVIP Small", Tipe: "seating", Kapasitas: 2},
+		},
+		seatsByArea: map[int64][]models.VenueSeat{
+			4: {
+				{ID: 1, VenueAreaID: 4, NomorKursi: "A1", Baris: &rowA},
+				{ID: 2, VenueAreaID: 4, NomorKursi: "A2", Baris: &rowA},
+				{ID: 10, VenueAreaID: 4, NomorKursi: "A10", Baris: &rowA},
+				{ID: 11, VenueAreaID: 4, NomorKursi: "B1", Baris: &rowB},
+				{ID: 12, VenueAreaID: 4, NomorKursi: "A3", Baris: &rowA},
+			},
+			6: {
+				{ID: 61, VenueAreaID: 6, NomorKursi: "V1"},
+			},
+		},
+		// A1 sudah dipakai tiket non-cancelled pada event ticket 41.
+		occupiedByET: map[int64][]int64{41: {1}},
+	}
+
+	driverName := fmt.Sprintf("stub_autoseat_%d", stubConfirmPaymentDriverCounter.Add(1))
+	sql.Register(driverName, &stubAutoSeatDriver{state: state})
+	sqlDB, err := sql.Open(driverName, "dsn")
+	if err != nil {
+		t.Fatalf("open sql.DB: %v", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB, PreferSimpleProtocol: true}), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open gorm.DB: %v", err)
+	}
+
+	items := []models.OrderItem{
+		{ID: 101, EventTicketID: 41, Quantity: 3}, // seating: A2, A3, A10 (A1 occupied, natural order)
+		{ID: 102, EventTicketID: 51, Quantity: 2}, // standing: no seats
+		{ID: 103, EventTicketID: 61, Quantity: 2}, // seating with only 1 seat: V1 then nil fallback
+	}
+
+	queues, err := allocateAutoSeatsInTx(gormDB, items)
+	if err != nil {
+		t.Fatalf("allocateAutoSeatsInTx error: %v", err)
+	}
+	if !state.lockedTickets {
+		t.Errorf("expected event_tickets to be locked with FOR UPDATE")
+	}
+	if got := queues[41]; len(got) != 3 || got[0] != 2 || got[1] != 12 || got[2] != 10 {
+		t.Errorf("event ticket 41 queue = %v, expected [2 12 10]", got)
+	}
+	if got := queues[51]; len(got) != 0 {
+		t.Errorf("standing event ticket 51 must have no seats, got %v", got)
+	}
+	if got := queues[61]; len(got) != 1 || got[0] != 61 {
+		t.Errorf("event ticket 61 queue = %v, expected [61]", got)
+	}
+
+	built, err := buildTicketsForOrderItemsWithSeats(items, time.Now().UTC(), queues)
+	if err != nil {
+		t.Fatalf("buildTicketsForOrderItemsWithSeats error: %v", err)
+	}
+	if len(built) != 7 {
+		t.Fatalf("expected 7 built tickets, got %d", len(built))
+	}
+	expected := []*int64{ptrInt64(2), ptrInt64(12), ptrInt64(10), nil, nil, ptrInt64(61), nil}
+	for i, exp := range expected {
+		got := built[i].VenueSeatID
+		if (exp == nil) != (got == nil) || (exp != nil && *exp != *got) {
+			t.Errorf("ticket[%d] venue_seat_id = %v, expected %v", i, derefInt64(got), derefInt64(exp))
+		}
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func derefInt64(p *int64) interface{} {
+	if p == nil {
+		return nil
+	}
+	return *p
+}

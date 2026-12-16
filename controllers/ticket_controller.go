@@ -17,6 +17,10 @@ type customerTicketItemDTO struct {
 	ID             int64      `json:"id"`
 	OrderID        int64      `json:"order_id"`
 	OrderItemID    int64      `json:"order_item_id"`
+	VenueSeatID    *int64     `json:"venue_seat_id,omitempty"`
+	NomorKursi     *string    `json:"nomor_kursi,omitempty"`
+	BarisKursi     *string    `json:"baris_kursi,omitempty"`
+	TipeArea       string     `json:"tipe_area,omitempty"`
 	KodeOrder      string     `json:"kode_order,omitempty"`
 	KodeTiket      string     `json:"kode_tiket"`
 	QRToken        string     `json:"qr_token"`
@@ -76,11 +80,13 @@ func parseTicketIdentifier(raw string) (*int64, *string, error) {
 	return nil, &trimmed, nil
 }
 
-func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, namaTiket string, ev *customerOrderEventDTO, venue *customerOrderVenueDTO) customerTicketItemDTO {
+func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, namaTiket, tipeArea string, ev *customerOrderEventDTO, venue *customerOrderVenueDTO) customerTicketItemDTO {
 	dto := customerTicketItemDTO{
 		ID:          ticket.ID,
 		OrderID:     orderID,
 		OrderItemID: ticket.OrderItemID,
+		VenueSeatID: ticket.VenueSeatID,
+		TipeArea:    tipeArea,
 		KodeOrder:   kodeOrder,
 		KodeTiket:   ticket.KodeTiket,
 		QRToken:     ticket.QRToken,
@@ -88,6 +94,11 @@ func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, nama
 		IssuedAt:    ticket.IssuedAt,
 		UsedAt:      ticket.UsedAt,
 		NamaTiket:   namaTiket,
+	}
+	if ticket.VenueSeat != nil {
+		nomor := ticket.VenueSeat.NomorKursi
+		dto.NomorKursi = &nomor
+		dto.BarisKursi = ticket.VenueSeat.Baris
 	}
 	if ev != nil {
 		dto.NamaKonser = ev.NamaKonser
@@ -134,7 +145,10 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 			return tx.Order("id ASC")
 		}).
 		Preload("OrderItems.EventTicket", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, event_id")
+			return tx.Select("id, event_id, venue_area_id")
+		}).
+		Preload("OrderItems.EventTicket.VenueArea", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, nama_area, tipe")
 		}).
 		Preload("OrderItems.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
@@ -162,14 +176,22 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 	}
 
 	itemNamesByID := make(map[int64]string, len(order.OrderItems))
+	itemAreaTypesByID := make(map[int64]string, len(order.OrderItems))
 	itemIDs := make([]int64, 0, len(order.OrderItems))
 	for _, item := range order.OrderItems {
 		itemIDs = append(itemIDs, item.ID)
 		itemNamesByID[item.ID] = item.NamaTiket
+		if item.EventTicket != nil && item.EventTicket.VenueArea != nil {
+			itemAreaTypesByID[item.ID] = item.EventTicket.VenueArea.Tipe
+		}
 	}
 
 	var tickets []models.Ticket
-	if err := db.Where("order_item_id IN ?", itemIDs).
+	if err := db.
+		Preload("VenueSeat", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, venue_area_id, nomor_kursi, baris")
+		}).
+		Where("order_item_id IN ?", itemIDs).
 		Order("id ASC").
 		Find(&tickets).Error; err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -180,7 +202,7 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 	evDTO, venueDTO := extractEventAndVenueFromOrderItems(order.OrderItems)
 	result := make([]customerTicketItemDTO, 0, len(tickets))
 	for _, tk := range tickets {
-		result = append(result, buildCustomerTicketDTO(tk, order.ID, order.KodeOrder, itemNamesByID[tk.OrderItemID], evDTO, venueDTO))
+		result = append(result, buildCustomerTicketDTO(tk, order.ID, order.KodeOrder, itemNamesByID[tk.OrderItemID], itemAreaTypesByID[tk.OrderItemID], evDTO, venueDTO))
 	}
 
 	return c.JSON(customerTicketListResponse{
@@ -217,6 +239,9 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 		Joins("JOIN order_items ON order_items.id = tickets.order_item_id").
 		Joins("JOIN orders ON orders.id = order_items.order_id").
 		Where("orders.user_id = ? AND orders.status = ?", customerID, "paid").
+		Preload("VenueSeat", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, venue_area_id, nomor_kursi, baris")
+		}).
 		Preload("OrderItem", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, order_id, event_ticket_id, nama_tiket")
 		}).
@@ -224,7 +249,10 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 			return tx.Select("id, kode_order, status")
 		}).
 		Preload("OrderItem.EventTicket", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, event_id")
+			return tx.Select("id, event_id, venue_area_id")
+		}).
+		Preload("OrderItem.EventTicket.VenueArea", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, nama_area, tipe")
 		}).
 		Preload("OrderItem.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
@@ -257,12 +285,17 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 		})
 	}
 
+	tipeArea := ""
+	if ticket.OrderItem.EventTicket != nil && ticket.OrderItem.EventTicket.VenueArea != nil {
+		tipeArea = ticket.OrderItem.EventTicket.VenueArea.Tipe
+	}
 	evDTO, venueDTO := extractEventAndVenueFromOrderItems([]models.OrderItem{*ticket.OrderItem})
 	dto := buildCustomerTicketDTO(
 		ticket,
 		ticket.OrderItem.Order.ID,
 		ticket.OrderItem.Order.KodeOrder,
 		ticket.OrderItem.NamaTiket,
+		tipeArea,
 		evDTO,
 		venueDTO,
 	)

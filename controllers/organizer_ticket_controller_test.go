@@ -36,6 +36,8 @@ type stubCheckInDBState struct {
 	events       map[int]*models.Event
 	organizers   map[int]*models.Organizer
 	members      []*models.OrganizerMember
+	refundItems  []*models.RefundItem
+	venueSeats   map[int64]*models.VenueSeat
 
 	holdDelayOnUpdate time.Duration
 	updateTicketErr   error
@@ -264,7 +266,7 @@ func (c *stubCheckInConn) QueryContext(_ context.Context, query string, args []d
 	defer c.state.mu.Unlock()
 
 	if strings.Contains(qLower, `from "tickets"`) {
-		cols := []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "issued_at", "used_at", "created_at", "updated_at"}
+		cols := []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "venue_seat_id", "issued_at", "used_at", "created_at", "updated_at"}
 		var matched *models.Ticket
 		if len(args) >= 1 {
 			if tokenStr, ok := args[0].Value.(string); ok {
@@ -279,7 +281,10 @@ func (c *stubCheckInConn) QueryContext(_ context.Context, query string, args []d
 		if matched == nil {
 			return &stubPasswordRows{cols: cols}, nil
 		}
-		var issuedVal, usedVal, createdVal, updatedVal driver.Value
+		var seatVal, issuedVal, usedVal, createdVal, updatedVal driver.Value
+		if matched.VenueSeatID != nil {
+			seatVal = *matched.VenueSeatID
+		}
 		if matched.IssuedAt != nil {
 			issuedVal = *matched.IssuedAt
 		}
@@ -300,6 +305,7 @@ func (c *stubCheckInConn) QueryContext(_ context.Context, query string, args []d
 				matched.KodeTiket,
 				matched.QRToken,
 				matched.Status,
+				seatVal,
 				issuedVal,
 				usedVal,
 				createdVal,
@@ -442,6 +448,45 @@ func (c *stubCheckInConn) QueryContext(_ context.Context, query string, args []d
 				org.Status,
 			}},
 		}, nil
+	}
+
+	if strings.Contains(qLower, `from "refund_items"`) && strings.Contains(qLower, "count(") {
+		ticketID, _ := extractInt64FromDriverValue(args[0].Value)
+		filterStatus := ""
+		if len(args) >= 2 {
+			if s, ok := args[1].Value.(string); ok {
+				filterStatus = strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		var count int64
+		for _, ri := range c.state.refundItems {
+			if ri.TicketID == ticketID && (filterStatus == "" || strings.ToLower(strings.TrimSpace(ri.Status)) == filterStatus) {
+				count++
+			}
+		}
+		return &stubPasswordRows{
+			cols: []string{"count"},
+			rows: [][]driver.Value{{count}},
+		}, nil
+	}
+
+	if strings.Contains(qLower, `from "venue_seats"`) {
+		cols := []string{"id", "venue_area_id", "nomor_kursi", "baris"}
+		if len(args) >= 1 {
+			if seatID, ok := extractInt64FromDriverValue(args[0].Value); ok {
+				if seat, exists := c.state.venueSeats[seatID]; exists {
+					var barisVal driver.Value
+					if seat.Baris != nil {
+						barisVal = *seat.Baris
+					}
+					return &stubPasswordRows{
+						cols: cols,
+						rows: [][]driver.Value{{seat.ID, seat.VenueAreaID, seat.NomorKursi, barisVal}},
+					}, nil
+				}
+			}
+		}
+		return &stubPasswordRows{cols: cols}, nil
 	}
 
 	return &stubPasswordRows{cols: []string{"id"}}, nil
@@ -765,6 +810,117 @@ func TestCheckInTicket(t *testing.T) {
 		}
 		if state.tickets[10].Status != "used" || state.tickets[10].UsedAt == nil {
 			t.Errorf("expected ticket to be marked used exactly once")
+		}
+	})
+
+	t.Run("15. proteksi QR check-in terhadap refund item active, failed, cancelled, used, dan tanpa refund", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+		checkInNowFunc = func() time.Time { return fixedNow }
+
+		t.Run("tiket dengan refund_items status active ditolak 409 tanpa mengubah status maupun used_at", func(t *testing.T) {
+			state := newDefaultStubCheckInState()
+			state.refundItems = []*models.RefundItem{
+				{ID: 1, RefundID: 55, TicketID: 10, TicketAmount: 300000, TotalRefundAmount: 300000, Status: "active"},
+			}
+			setupStubCheckInDB(t, state)
+
+			app := newCheckInTestApp(101, "organizer")
+			resp, body := doCheckInRequest(app, fmt.Sprintf(`{"qr_token":%q,"event_id":7}`, validQR))
+			if resp.StatusCode != fiber.StatusConflict {
+				t.Fatalf("status = %d, expected 409 Conflict, body = %s", resp.StatusCode, body)
+			}
+			if !strings.Contains(strings.ToLower(body), "refund") {
+				t.Errorf("expected clear refund conflict message, got body = %s", body)
+			}
+			if state.tickets[10].Status != "valid" {
+				t.Errorf("ticket status MUST remain valid, got %q", state.tickets[10].Status)
+			}
+			if state.tickets[10].UsedAt != nil {
+				t.Errorf("ticket used_at MUST remain nil, got %v", state.tickets[10].UsedAt)
+			}
+			if state.rollbackCount.Load() == 0 {
+				t.Errorf("expected transaction rollback when active refund blocks check-in")
+			}
+		})
+
+		t.Run("tiket dengan refund_items status failed atau cancelled tetap bisa check-in jika tiket valid", func(t *testing.T) {
+			for _, refItemStatus := range []string{"failed", "cancelled"} {
+				state := newDefaultStubCheckInState()
+				state.refundItems = []*models.RefundItem{
+					{ID: 2, RefundID: 56, TicketID: 10, TicketAmount: 300000, TotalRefundAmount: 300000, Status: refItemStatus},
+				}
+				setupStubCheckInDB(t, state)
+
+				app := newCheckInTestApp(101, "organizer")
+				resp, body := doCheckInRequest(app, fmt.Sprintf(`{"qr_token":%q,"event_id":7}`, validQR))
+				if resp.StatusCode != fiber.StatusOK {
+					t.Fatalf("[%s] status = %d, expected 200 OK, body = %s", refItemStatus, resp.StatusCode, body)
+				}
+				if state.tickets[10].Status != "used" || state.tickets[10].UsedAt == nil || !state.tickets[10].UsedAt.Equal(fixedNow) {
+					t.Errorf("[%s] expected ticket status=used & used_at=%v, got status=%q used_at=%v",
+						refItemStatus, fixedNow, state.tickets[10].Status, state.tickets[10].UsedAt)
+				}
+			}
+		})
+
+		t.Run("tiket used dan cancelled tetap ditolak tanpa memodifikasi state", func(t *testing.T) {
+			usedTime := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+			stateUsed := newDefaultStubCheckInState()
+			stateUsed.tickets[10].Status = "used"
+			stateUsed.tickets[10].UsedAt = &usedTime
+			setupStubCheckInDB(t, stateUsed)
+
+			app := newCheckInTestApp(101, "organizer")
+			respUsed, _ := doCheckInRequest(app, fmt.Sprintf(`{"qr_token":%q,"event_id":7}`, validQR))
+			if respUsed.StatusCode != fiber.StatusConflict {
+				t.Errorf("used ticket expected 409, got %d", respUsed.StatusCode)
+			}
+			if stateUsed.tickets[10].Status != "used" || stateUsed.tickets[10].UsedAt == nil || !stateUsed.tickets[10].UsedAt.Equal(usedTime) {
+				t.Errorf("used ticket state mutated unexpectedly")
+			}
+
+			stateCancelled := newDefaultStubCheckInState()
+			stateCancelled.tickets[10].Status = "cancelled"
+			stateCancelled.refundItems = []*models.RefundItem{
+				{ID: 3, RefundID: 57, TicketID: 10, TicketAmount: 300000, TotalRefundAmount: 300000, Status: "active"},
+			}
+			setupStubCheckInDB(t, stateCancelled)
+
+			respCancelled, _ := doCheckInRequest(app, fmt.Sprintf(`{"qr_token":%q,"event_id":7}`, validQR))
+			if respCancelled.StatusCode != fiber.StatusConflict {
+				t.Errorf("cancelled ticket expected 409, got %d", respCancelled.StatusCode)
+			}
+			if stateCancelled.tickets[10].Status != "cancelled" || stateCancelled.tickets[10].UsedAt != nil {
+				t.Errorf("cancelled ticket state mutated unexpectedly")
+			}
+		})
+	})
+
+	t.Run("16. check-in response returns venue_seat_id, nomor_kursi, and baris_kursi when seat assigned", func(t *testing.T) {
+		state := newDefaultStubCheckInState()
+		seatID := int64(55)
+		barisB := "B"
+		state.tickets[10].VenueSeatID = &seatID
+		state.venueSeats = map[int64]*models.VenueSeat{
+			55: {ID: 55, VenueAreaID: 4, NomorKursi: "B14", Baris: &barisB},
+		}
+		setupStubCheckInDB(t, state)
+
+		app := newCheckInTestApp(101, "organizer")
+		resp, body := doCheckInRequest(app, fmt.Sprintf(`{"qr_token":%q,"event_id":7}`, validQR))
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200 OK, body = %s", resp.StatusCode, body)
+		}
+		var parsed struct {
+			Data *checkInTicketData `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("unmarshal check-in response: %v", err)
+		}
+		if parsed.Data == nil || parsed.Data.VenueSeatID == nil || *parsed.Data.VenueSeatID != 55 ||
+			parsed.Data.NomorKursi == nil || *parsed.Data.NomorKursi != "B14" ||
+			parsed.Data.BarisKursi == nil || *parsed.Data.BarisKursi != "B" {
+			t.Errorf("expected seat metadata on check-in response, got %+v", parsed.Data)
 		}
 	})
 }

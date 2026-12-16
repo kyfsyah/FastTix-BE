@@ -176,6 +176,8 @@ type stubOrderDBState struct {
 	paymentsList   []stubPaymentRow
 	eventsMap      map[int64]stubEventRow
 	venuesMap      map[int64]stubVenueRow
+	venueAreasMap  map[int64]stubVenueAreaRow
+	venueSeatsMap  map[int64]stubVenueSeatRow
 	ticketsList    []stubTicketRow
 	orderTotal     int64
 	orderQueries   []string
@@ -212,12 +214,27 @@ type stubVenueRow struct {
 	kota string
 }
 
+type stubVenueAreaRow struct {
+	id       int64
+	venueID  int64
+	namaArea string
+	tipe     string
+}
+
+type stubVenueSeatRow struct {
+	id          int64
+	venueAreaID int64
+	nomorKursi  string
+	baris       *string
+}
+
 type stubTicketRow struct {
 	id          int64
 	orderItemID int64
 	kodeTiket   string
 	qrToken     string
 	status      string
+	venueSeatID *int64
 	issuedAt    *time.Time
 	usedAt      *time.Time
 }
@@ -483,17 +500,20 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 				if !okOrd || ord.userID != filterUserID || ord.status != filterStatus {
 					continue
 				}
-				var issuedVal, usedVal driver.Value
+				var venueSeatVal, issuedVal, usedVal driver.Value
+				if tk.venueSeatID != nil {
+					venueSeatVal = *tk.venueSeatID
+				}
 				if tk.issuedAt != nil {
 					issuedVal = *tk.issuedAt
 				}
 				if tk.usedAt != nil {
 					usedVal = *tk.usedAt
 				}
-				rows = append(rows, []driver.Value{tk.id, tk.orderItemID, tk.kodeTiket, tk.qrToken, tk.status, issuedVal, usedVal})
+				rows = append(rows, []driver.Value{tk.id, tk.orderItemID, tk.kodeTiket, tk.qrToken, tk.status, venueSeatVal, issuedVal, usedVal})
 			}
 			return &stubGenericRows{
-				cols: []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "issued_at", "used_at"},
+				cols: []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "venue_seat_id", "issued_at", "used_at"},
 				rows: rows,
 			}, nil
 		}
@@ -509,17 +529,40 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 			if len(itemIDs) > 0 && !itemIDs[tk.orderItemID] {
 				continue
 			}
-			var issuedVal, usedVal driver.Value
+			var venueSeatVal, issuedVal, usedVal driver.Value
+			if tk.venueSeatID != nil {
+				venueSeatVal = *tk.venueSeatID
+			}
 			if tk.issuedAt != nil {
 				issuedVal = *tk.issuedAt
 			}
 			if tk.usedAt != nil {
 				usedVal = *tk.usedAt
 			}
-			rows = append(rows, []driver.Value{tk.id, tk.orderItemID, tk.kodeTiket, tk.qrToken, tk.status, issuedVal, usedVal})
+			rows = append(rows, []driver.Value{tk.id, tk.orderItemID, tk.kodeTiket, tk.qrToken, tk.status, venueSeatVal, issuedVal, usedVal})
 		}
 		return &stubGenericRows{
-			cols: []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "issued_at", "used_at"},
+			cols: []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "venue_seat_id", "issued_at", "used_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "venue_seats"`) {
+		var rows [][]driver.Value
+		seen := make(map[int64]bool)
+		for _, a := range args {
+			if id, ok := a.Value.(int64); ok && !seen[id] {
+				if seat, exists := c.state.venueSeatsMap[id]; exists {
+					seen[id] = true
+					var barisVal driver.Value
+					if seat.baris != nil {
+						barisVal = *seat.baris
+					}
+					rows = append(rows, []driver.Value{seat.id, seat.venueAreaID, seat.nomorKursi, barisVal})
+				}
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "venue_area_id", "nomor_kursi", "baris"},
 			rows: rows,
 		}, nil
 	}
@@ -530,6 +573,22 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 		}, nil
 	}
 	if strings.Contains(qLower, `from "venue_areas"`) {
+		if len(c.state.venueAreasMap) > 0 {
+			var rows [][]driver.Value
+			seen := make(map[int64]bool)
+			for _, a := range args {
+				if id, ok := a.Value.(int64); ok && !seen[id] {
+					if area, exists := c.state.venueAreasMap[id]; exists {
+						seen[id] = true
+						rows = append(rows, []driver.Value{area.id, area.venueID, area.namaArea, area.tipe, int64(500), time.Now()})
+					}
+				}
+			}
+			return &stubGenericRows{
+				cols: []string{"id", "venue_id", "nama_area", "tipe", "kapasitas", "created_at"},
+				rows: rows,
+			}, nil
+		}
 		return &stubGenericRows{
 			cols: []string{"id", "venue_id", "nama_area", "tipe", "kapasitas", "created_at"},
 			rows: [][]driver.Value{{int64(4), int64(10), "Tribun A", "seating", int64(500), time.Now()}},
@@ -1400,4 +1459,106 @@ func TestGetOrders_DeterministicLatestPayment(t *testing.T) {
 			t.Errorf("Order 3 ASC order expected largest ID 302, got %+v", byID[3].Payment)
 		}
 	})
+}
+
+func TestCustomerOrderAndTicketSeatMetadata(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	seatID := int64(88)
+	barisA := "A"
+	paidAt := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+
+	state := &stubOrderDBState{
+		orders: []stubOrderRow{
+			{id: 50, kodeOrder: "FTX-SEAT-01", userID: 10, namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "08123", subtotal: 300000, adminFee: 15000, totalHarga: 315000, status: "paid", salesChannel: "online", paidAt: &paidAt, createdAt: paidAt, updatedAt: paidAt},
+		},
+		orderItems: []stubOrderItemRow{
+			{id: 501, orderID: 50, eventTicketID: 71, namaTiket: "Regular - CAT 1", harga: 150000, quantity: 1, subtotal: 150000, createdAt: paidAt},
+			{id: 502, orderID: 50, eventTicketID: 72, namaTiket: "Festival - Standing", harga: 150000, quantity: 1, subtotal: 150000, createdAt: paidAt},
+		},
+		tickets: map[int64]stubOrderTicketRow{
+			71: {id: 71, eventID: 1, kategoriID: 1, venueAreaID: 4, harga: 150000, kuota: 100, terjual: 1},
+			72: {id: 72, eventID: 1, kategoriID: 2, venueAreaID: 5, harga: 150000, kuota: 100, terjual: 1},
+		},
+		eventsMap: map[int64]stubEventRow{
+			1: {id: 1, namaKonser: "FastTix Fest", tanggalMulai: paidAt.Add(24 * time.Hour), venueID: 10},
+		},
+		venuesMap: map[int64]stubVenueRow{
+			10: {id: 10, nama: "Indonesia Arena", kota: "Jakarta"},
+		},
+		venueAreasMap: map[int64]stubVenueAreaRow{
+			4: {id: 4, venueID: 10, namaArea: "CAT 1", tipe: "seating"},
+			5: {id: 5, venueID: 10, namaArea: "Festival", tipe: "standing"},
+		},
+		venueSeatsMap: map[int64]stubVenueSeatRow{
+			88: {id: 88, venueAreaID: 4, nomorKursi: "A12", baris: &barisA},
+		},
+		ticketsList: []stubTicketRow{
+			{id: 701, orderItemID: 501, kodeTiket: "TIX-SEAT-A12", qrToken: "550e8400-e29b-41d4-a716-446655440011", status: "valid", venueSeatID: &seatID, issuedAt: &paidAt},
+			{id: 702, orderItemID: 502, kodeTiket: "TIX-STAND-01", qrToken: "550e8400-e29b-41d4-a716-446655440012", status: "valid", venueSeatID: nil, issuedAt: &paidAt},
+		},
+	}
+	setupStubOrderDB(t, state)
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error {
+		c.Locals("userID", 10)
+		c.Locals("userRole", "customer")
+		return c.Next()
+	})
+	app.Get("/api/orders/:id", GetMyOrderByID)
+	app.Get("/api/orders/:id/tickets", GetMyOrderTickets)
+	app.Get("/api/tickets/:identifier", GetMyTicketDetail)
+
+	// 1. Order detail includes seat metadata + tipe_area
+	respOrder, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/50", nil))
+	bOrder, _ := io.ReadAll(respOrder.Body)
+	if respOrder.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/orders/50 = %d, body = %s", respOrder.StatusCode, string(bOrder))
+	}
+	var parsedOrder customerOrderDetailResponse
+	if err := json.Unmarshal(bOrder, &parsedOrder); err != nil {
+		t.Fatalf("unmarshal order detail: %v", err)
+	}
+	if len(parsedOrder.Data.Tickets) != 2 {
+		t.Fatalf("expected 2 tickets, got %d", len(parsedOrder.Data.Tickets))
+	}
+	t0, t1 := parsedOrder.Data.Tickets[0], parsedOrder.Data.Tickets[1]
+	if t0.VenueSeatID == nil || *t0.VenueSeatID != 88 || t0.NomorKursi == nil || *t0.NomorKursi != "A12" ||
+		t0.BarisKursi == nil || *t0.BarisKursi != "A" || t0.TipeArea != "seating" {
+		t.Errorf("unexpected seated ticket DTO on order detail: %+v", t0)
+	}
+	if t1.VenueSeatID != nil || t1.NomorKursi != nil || t1.BarisKursi != nil || t1.TipeArea != "standing" {
+		t.Errorf("unexpected standing ticket DTO on order detail: %+v", t1)
+	}
+
+	// 2. Order tickets list endpoint
+	respList, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/50/tickets", nil))
+	bList, _ := io.ReadAll(respList.Body)
+	if respList.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/orders/50/tickets = %d, body = %s", respList.StatusCode, string(bList))
+	}
+	var parsedList customerTicketListResponse
+	if err := json.Unmarshal(bList, &parsedList); err != nil {
+		t.Fatalf("unmarshal ticket list: %v", err)
+	}
+	if len(parsedList.Data) != 2 || parsedList.Data[0].NomorKursi == nil || *parsedList.Data[0].NomorKursi != "A12" || parsedList.Data[1].TipeArea != "standing" {
+		t.Errorf("unexpected ticket list DTOs: %+v", parsedList.Data)
+	}
+
+	// 3. Single ticket detail endpoint
+	respSingle, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/tickets/TIX-SEAT-A12", nil))
+	bSingle, _ := io.ReadAll(respSingle.Body)
+	if respSingle.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/tickets/TIX-SEAT-A12 = %d, body = %s", respSingle.StatusCode, string(bSingle))
+	}
+	var parsedSingle customerTicketDetailResponse
+	if err := json.Unmarshal(bSingle, &parsedSingle); err != nil {
+		t.Fatalf("unmarshal ticket detail: %v", err)
+	}
+	if parsedSingle.Data == nil || parsedSingle.Data.NomorKursi == nil || *parsedSingle.Data.NomorKursi != "A12" ||
+		parsedSingle.Data.BarisKursi == nil || *parsedSingle.Data.BarisKursi != "A" || parsedSingle.Data.TipeArea != "seating" {
+		t.Errorf("unexpected single ticket DTO: %+v", parsedSingle.Data)
+	}
 }

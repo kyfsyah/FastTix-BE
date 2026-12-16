@@ -121,13 +121,25 @@ func parseMidtransNotificationGrossAmount(raw string) (models.Rupiah, error) {
 	return parsed, nil
 }
 
-func applyMidtransMetadataUpdates(updates map[string]interface{}, req *midtransNotificationRequest, trxStatus string, nowUTC time.Time) {
+type midtransStatusInput struct {
+	MidtransOrderID   string
+	GrossAmountRaw    string
+	HasGrossAmount    bool
+	TransactionStatus string
+	FraudStatus       string
+	TransactionID     string
+	PaymentType       string
+	SettlementTime    string
+	TransactionTime   string
+}
+
+func applyMidtransMetadataUpdates(updates map[string]interface{}, input midtransStatusInput, trxStatus string, nowUTC time.Time) {
 	updates["transaction_status"] = trxStatus
 	updates["updated_at"] = nowUTC
-	if trxID := strings.TrimSpace(req.TransactionID); trxID != "" {
+	if trxID := strings.TrimSpace(input.TransactionID); trxID != "" {
 		updates["midtrans_transaction_id"] = trxID
 	}
-	if payType := strings.TrimSpace(req.PaymentType); payType != "" {
+	if payType := strings.TrimSpace(input.PaymentType); payType != "" {
 		updates["payment_type"] = payType
 	}
 }
@@ -136,13 +148,13 @@ func recordLateSettlementAnomalyInTx(
 	tx *gorm.DB,
 	lockedPayment *models.Payment,
 	paymentStatus string,
-	req *midtransNotificationRequest,
+	input midtransStatusInput,
 	trxStatus string,
 	nowUTC time.Time,
 	anomalyNote string,
 	respData *midtransWebhookData,
 ) error {
-	settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+	settledAt := parseMidtransTimestamp(input.SettlementTime, parseMidtransTimestamp(input.TransactionTime, nowUTC))
 	updates := map[string]interface{}{
 		"settlement_time": settledAt,
 		"notes":           anomalyNote,
@@ -151,7 +163,7 @@ func recordLateSettlementAnomalyInTx(
 		updates["status"] = "rejected"
 		respData.PaymentStatus = "rejected"
 	}
-	applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+	applyMidtransMetadataUpdates(updates, input, trxStatus, nowUTC)
 	return tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error
 }
 
@@ -250,25 +262,63 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 	}
 	db := config.DB.WithContext(ctx)
 
-	var lookupPayment models.Payment
-	if err := db.Where("midtrans_order_id = ?", req.OrderID).First(&lookupPayment).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			log.Printf("[MIDTRANS WEBHOOK WARN] payment tidak ditemukan untuk midtrans_order_id=%s", strings.TrimSpace(req.OrderID))
-			return respondMidtransWebhookError(c, errWebhookPaymentNotFound)
-		}
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Message: "Gagal mencari data pembayaran",
-		})
+	respMessage, respData, err := processMidtransStatusUpdate(db, midtransStatusInput{
+		MidtransOrderID:   req.OrderID,
+		GrossAmountRaw:    req.GrossAmount,
+		HasGrossAmount:    true,
+		TransactionStatus: req.TransactionStatus,
+		FraudStatus:       req.FraudStatus,
+		TransactionID:     req.TransactionID,
+		PaymentType:       req.PaymentType,
+		SettlementTime:    req.SettlementTime,
+		TransactionTime:   req.TransactionTime,
+	}, &notifGrossAmount)
+	if err != nil {
+		return respondMidtransWebhookError(c, err)
 	}
 
-	trxStatus := strings.ToLower(strings.TrimSpace(req.TransactionStatus))
-	fraudStatus := strings.ToLower(strings.TrimSpace(req.FraudStatus))
+	return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
+		Message: respMessage,
+		Data:    respData,
+	})
+}
+
+func processMidtransStatusUpdate(
+	db *gorm.DB,
+	input midtransStatusInput,
+	preParsedGrossAmount *models.Rupiah,
+) (string, *midtransWebhookData, error) {
+	var parsedGrossAmount models.Rupiah
+	hasCheckedAmount := false
+	if preParsedGrossAmount != nil {
+		parsedGrossAmount = *preParsedGrossAmount
+		hasCheckedAmount = true
+	} else if input.HasGrossAmount && strings.TrimSpace(input.GrossAmountRaw) != "" {
+		parsed, err := parseMidtransNotificationGrossAmount(input.GrossAmountRaw)
+		if err != nil {
+			return "", nil, errWebhookAmountMismatch
+		}
+		parsedGrossAmount = parsed
+		hasCheckedAmount = true
+	}
+
+	var lookupPayment models.Payment
+	if err := db.Where("midtrans_order_id = ?", input.MidtransOrderID).First(&lookupPayment).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("[MIDTRANS WEBHOOK WARN] payment tidak ditemukan untuk midtrans_order_id=%s", strings.TrimSpace(input.MidtransOrderID))
+			return "", nil, errWebhookPaymentNotFound
+		}
+		return "", nil, err
+	}
+
+	trxStatus := strings.ToLower(strings.TrimSpace(input.TransactionStatus))
+	fraudStatus := strings.ToLower(strings.TrimSpace(input.FraudStatus))
 	outcome := classifyMidtransNotification(trxStatus, fraudStatus)
 
 	var respData midtransWebhookData
 	respMessage := "Notifikasi Midtrans berhasil diproses"
 
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		// Kunci order terlebih dahulu lalu payment (urutan sama dengan alur transaksi lain agar bebas deadlock).
 		var lockedOrder models.Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -290,7 +340,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 			return err
 		}
 
-		if lockedPayment.MidtransOrderID == nil || *lockedPayment.MidtransOrderID != req.OrderID {
+		if lockedPayment.MidtransOrderID == nil || *lockedPayment.MidtransOrderID != input.MidtransOrderID {
 			return errWebhookPaymentNotFound
 		}
 
@@ -302,9 +352,9 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 			return errWebhookNotOnlineOrder
 		}
 
-		if notifGrossAmount != lockedPayment.JumlahBayar || notifGrossAmount != lockedOrder.TotalHarga {
+		if hasCheckedAmount && (parsedGrossAmount != lockedPayment.JumlahBayar || parsedGrossAmount != lockedOrder.TotalHarga) {
 			log.Printf("[MIDTRANS WEBHOOK WARN] nominal tidak cocok midtrans_order_id=%s order_id=%d notif=%d payment=%d order=%d",
-				req.OrderID, lockedOrder.ID, int64(notifGrossAmount), int64(lockedPayment.JumlahBayar), int64(lockedOrder.TotalHarga))
+				input.MidtransOrderID, lockedOrder.ID, int64(parsedGrossAmount), int64(lockedPayment.JumlahBayar), int64(lockedOrder.TotalHarga))
 			return errWebhookAmountMismatch
 		}
 
@@ -313,7 +363,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 		nowUTC := paymentNowFunc().UTC()
 
 		respData = midtransWebhookData{
-			MidtransOrderID:   req.OrderID,
+			MidtransOrderID:   input.MidtransOrderID,
 			OrderID:           lockedOrder.ID,
 			OrderStatus:       orderStatus,
 			PaymentID:         lockedPayment.ID,
@@ -343,7 +393,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 						"status": "rejected",
 						"notes":  anomalyNote,
 					}
-					applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+					applyMidtransMetadataUpdates(updates, input, trxStatus, nowUTC)
 					if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
 						return err
 					}
@@ -356,11 +406,11 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 
 			if orderStatus == "expired" || orderStatus == "cancelled" {
 				anomalyNote := fmt.Sprintf("Pembayaran sukses terlambat (%s) diterima saat order berstatus %s; perlu tindak lanjut refund manual", trxStatus, orderStatus)
-				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, req, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
+				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, input, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
 					return err
 				}
 				log.Printf("[MIDTRANS WEBHOOK ANOMALY] pembayaran berhasil terlambat order_id=%d payment_id=%d order_status=%s midtrans_order_id=%s trx_status=%s",
-					lockedOrder.ID, lockedPayment.ID, orderStatus, req.OrderID, trxStatus)
+					lockedOrder.ID, lockedPayment.ID, orderStatus, input.MidtransOrderID, trxStatus)
 				respMessage = "Notifikasi diterima: order sudah kedaluwarsa atau dibatalkan, tiket tidak diterbitkan"
 				return nil
 			}
@@ -381,23 +431,23 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 			}
 			if eventStatus, eventErr := validateEventStatusForPaymentCompletion(orderEvent); eventErr != nil {
 				anomalyNote := fmt.Sprintf("Pembayaran sukses terlambat (%s) diterima saat event berstatus %s; perlu tindak lanjut refund manual", trxStatus, eventStatus)
-				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, req, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
+				if err := recordLateSettlementAnomalyInTx(tx, &lockedPayment, paymentStatus, input, trxStatus, nowUTC, anomalyNote, &respData); err != nil {
 					return err
 				}
 				log.Printf("[MIDTRANS WEBHOOK ANOMALY] pembayaran berhasil terlambat saat event=%s order_id=%d payment_id=%d midtrans_order_id=%s trx_status=%s",
-					eventStatus, lockedOrder.ID, lockedPayment.ID, req.OrderID, trxStatus)
+					eventStatus, lockedOrder.ID, lockedPayment.ID, input.MidtransOrderID, trxStatus)
 				respMessage = "Notifikasi diterima: event dibatalkan atau masih draft, tiket tidak diterbitkan"
 				return nil
 			}
 
 			if paymentStatus != "pending" {
-				settledAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+				settledAt := parseMidtransTimestamp(input.SettlementTime, parseMidtransTimestamp(input.TransactionTime, nowUTC))
 				anomalyNote := fmt.Sprintf("Notifikasi sukses (%s) diterima untuk payment berstatus %s; tidak dapat diverifikasi ulang", trxStatus, paymentStatus)
 				updates := map[string]interface{}{
 					"settlement_time": settledAt,
 					"notes":           anomalyNote,
 				}
-				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+				applyMidtransMetadataUpdates(updates, input, trxStatus, nowUTC)
 				if err := tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(updates).Error; err != nil {
 					return err
 				}
@@ -406,14 +456,14 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 				return nil
 			}
 
-			paidAt := parseMidtransTimestamp(req.SettlementTime, parseMidtransTimestamp(req.TransactionTime, nowUTC))
+			paidAt := parseMidtransTimestamp(input.SettlementTime, parseMidtransTimestamp(input.TransactionTime, nowUTC))
 
 			payUpdates := map[string]interface{}{
 				"status":          "verified",
 				"verified_at":     nowUTC,
 				"settlement_time": paidAt,
 			}
-			applyMidtransMetadataUpdates(payUpdates, req, trxStatus, nowUTC)
+			applyMidtransMetadataUpdates(payUpdates, input, trxStatus, nowUTC)
 
 			payRes := tx.Model(&models.Payment{}).
 				Where("id = ? AND status = ?", lockedPayment.ID, "pending").
@@ -455,7 +505,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 				return nil
 			}
 			updates := map[string]interface{}{}
-			applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+			applyMidtransMetadataUpdates(updates, input, trxStatus, nowUTC)
 			if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
 				return err
 			}
@@ -467,7 +517,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 				updates := map[string]interface{}{
 					"status": "rejected",
 				}
-				applyMidtransMetadataUpdates(updates, req, trxStatus, nowUTC)
+				applyMidtransMetadataUpdates(updates, input, trxStatus, nowUTC)
 				if err := tx.Model(&models.Payment{}).Where("id = ? AND status = ?", lockedPayment.ID, "pending").Updates(updates).Error; err != nil {
 					return err
 				}
@@ -482,11 +532,7 @@ func HandleMidtransNotification(c *fiber.Ctx) error {
 	})
 
 	if err != nil {
-		return respondMidtransWebhookError(c, err)
+		return "", nil, err
 	}
-
-	return c.Status(fiber.StatusOK).JSON(midtransWebhookResponse{
-		Message: respMessage,
-		Data:    &respData,
-	})
+	return respMessage, &respData, nil
 }

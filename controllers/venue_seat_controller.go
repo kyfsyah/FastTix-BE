@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"fasttix-backend/models"
 	"github.com/gofiber/fiber/v2"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type createVenueSeatRequest struct {
@@ -292,6 +294,240 @@ func CreateVenueSeat(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(venueSeatResponse{
 		Message: "Kursi venue berhasil ditambahkan",
 		Data:    &seat,
+	})
+}
+
+const maxBulkSeatCreate = 500
+
+type bulkCreateVenueSeatsRequest struct {
+	Rows        []string `json:"rows"`
+	StartNumber int      `json:"start_number"`
+	EndNumber   int      `json:"end_number"`
+	Prefix      string   `json:"prefix"`
+	Separator   string   `json:"separator"`
+}
+
+type bulkCreateVenueSeatsData struct {
+	CreatedCount int                `json:"created_count"`
+	SkippedCount int                `json:"skipped_count"`
+	Seats        []models.VenueSeat `json:"seats"`
+}
+
+type bulkCreateVenueSeatsResponse struct {
+	Message string                   `json:"message"`
+	Data    bulkCreateVenueSeatsData `json:"data"`
+}
+
+var (
+	errBulkSeatAreaNotFound = errors.New("area venue tidak ditemukan")
+	errBulkSeatNotSeating   = errors.New("area bukan bertipe seating")
+)
+
+type errBulkSeatCapacityExceeded struct {
+	kapasitas int
+	existing  int
+}
+
+func (e *errBulkSeatCapacityExceeded) Error() string {
+	remaining := e.kapasitas - e.existing
+	if remaining < 0 {
+		remaining = 0
+	}
+	return fmt.Sprintf("Jumlah kursi melebihi kapasitas area (%d). Sisa slot kursi tersedia: %d", e.kapasitas, remaining)
+}
+
+func generateBulkSeatCandidates(areaID int64, cleanedRows []string, startNumber, endNumber int, prefix, separator string) []models.VenueSeat {
+	perRow := endNumber - startNumber + 1
+	if len(cleanedRows) == 0 {
+		candidates := make([]models.VenueSeat, 0, perRow)
+		for num := startNumber; num <= endNumber; num++ {
+			candidates = append(candidates, models.VenueSeat{
+				VenueAreaID: areaID,
+				NomorKursi:  prefix + strconv.Itoa(num),
+			})
+		}
+		return candidates
+	}
+
+	candidates := make([]models.VenueSeat, 0, len(cleanedRows)*perRow)
+	for _, row := range cleanedRows {
+		rowCopy := row
+		for num := startNumber; num <= endNumber; num++ {
+			candidates = append(candidates, models.VenueSeat{
+				VenueAreaID: areaID,
+				NomorKursi:  prefix + row + separator + strconv.Itoa(num),
+				Baris:       &rowCopy,
+			})
+		}
+	}
+	return candidates
+}
+
+// BulkCreateVenueSeats - POST /api/venue-areas/:areaId/seats/bulk (Protected + AdminOnly)
+func BulkCreateVenueSeats(c *fiber.Ctx) error {
+	areaID, err := parseVenueSeatAreaID(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	req := new(bulkCreateVenueSeatsRequest)
+	if err := c.BodyParser(req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format request tidak valid",
+		})
+	}
+
+	if req.StartNumber < 1 {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "start_number wajib bilangan bulat minimal 1",
+		})
+	}
+	if req.EndNumber < req.StartNumber {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "end_number tidak boleh lebih kecil dari start_number",
+		})
+	}
+
+	cleanedRows := make([]string, 0, len(req.Rows))
+	seenRows := make(map[string]bool, len(req.Rows))
+	for _, rawRow := range req.Rows {
+		row := strings.TrimSpace(rawRow)
+		if row == "" {
+			continue
+		}
+		lowerRow := strings.ToLower(row)
+		if seenRows[lowerRow] {
+			continue
+		}
+		seenRows[lowerRow] = true
+		cleanedRows = append(cleanedRows, row)
+	}
+
+	perRowCount := req.EndNumber - req.StartNumber + 1
+	rowMultiplier := len(cleanedRows)
+	if rowMultiplier == 0 {
+		rowMultiplier = 1
+	}
+	if perRowCount > maxBulkSeatCreate || rowMultiplier > maxBulkSeatCreate || perRowCount*rowMultiplier > maxBulkSeatCreate {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: fmt.Sprintf("Maksimal %d kursi dapat ditambahkan dalam satu kali permintaan", maxBulkSeatCreate),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	candidates := generateBulkSeatCandidates(
+		areaID,
+		cleanedRows,
+		req.StartNumber,
+		req.EndNumber,
+		strings.TrimSpace(req.Prefix),
+		req.Separator,
+	)
+
+	toInsert := make([]models.VenueSeat, 0, len(candidates))
+	skippedCount := 0
+
+	err = config.DB.WithContext(c.UserContext()).Transaction(func(tx *gorm.DB) error {
+		var area models.VenueArea
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&area, areaID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errBulkSeatAreaNotFound
+			}
+			return err
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(area.Tipe), "seating") {
+			return errBulkSeatNotSeating
+		}
+
+		var existingSeats []models.VenueSeat
+		if err := tx.Select("id, nomor_kursi").Where("venue_area_id = ?", areaID).Find(&existingSeats).Error; err != nil {
+			return err
+		}
+
+		existingNumbers := make(map[string]bool, len(existingSeats)+len(candidates))
+		for _, seat := range existingSeats {
+			existingNumbers[strings.ToLower(strings.TrimSpace(seat.NomorKursi))] = true
+		}
+
+		for _, candidate := range candidates {
+			key := strings.ToLower(strings.TrimSpace(candidate.NomorKursi))
+			if existingNumbers[key] {
+				skippedCount++
+				continue
+			}
+			existingNumbers[key] = true
+			toInsert = append(toInsert, candidate)
+		}
+
+		if area.Kapasitas > 0 && len(existingSeats)+len(toInsert) > area.Kapasitas {
+			return &errBulkSeatCapacityExceeded{
+				kapasitas: area.Kapasitas,
+				existing:  len(existingSeats),
+			}
+		}
+
+		if len(toInsert) > 0 {
+			if err := tx.CreateInBatches(&toInsert, 100).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		if errors.Is(err, errBulkSeatAreaNotFound) || isForeignKeyConstraintError(err) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Area venue tidak ditemukan",
+			})
+		}
+		if errors.Is(err, errBulkSeatNotSeating) {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Kursi hanya dapat ditambahkan pada area bertipe seating",
+			})
+		}
+		var capErr *errBulkSeatCapacityExceeded
+		if errors.As(err, &capErr) {
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: capErr.Error(),
+			})
+		}
+		if isUniqueConstraintError(err) {
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Sebagian nomor kursi sudah terdaftar pada area ini",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menambahkan kursi venue secara massal",
+		})
+	}
+
+	if len(toInsert) == 0 {
+		return c.Status(fiber.StatusOK).JSON(bulkCreateVenueSeatsResponse{
+			Message: "Seluruh nomor kursi pada rentang tersebut sudah terdaftar",
+			Data: bulkCreateVenueSeatsData{
+				CreatedCount: 0,
+				SkippedCount: skippedCount,
+				Seats:        []models.VenueSeat{},
+			},
+		})
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(bulkCreateVenueSeatsResponse{
+		Message: fmt.Sprintf("%d kursi berhasil ditambahkan", len(toInsert)),
+		Data: bulkCreateVenueSeatsData{
+			CreatedCount: len(toInsert),
+			SkippedCount: skippedCount,
+			Seats:        toInsert,
+		},
 	})
 }
 
