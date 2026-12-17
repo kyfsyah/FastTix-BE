@@ -276,7 +276,7 @@ func TestCustomerTickets_WithStubDB(t *testing.T) {
 			}
 		}
 
-		// Tickets from non-paid orders (pending, expired, cancelled) -> 404
+		// Tickets from non-paid orders (pending, expired, cancelled without payment) -> 404
 		for _, path := range []string{
 			"/api/tickets/903", "/api/tickets/TIX-20261214-PEND0003",
 			"/api/tickets/904", "/api/tickets/TIX-20261214-EXPR0004",
@@ -288,4 +288,107 @@ func TestCustomerTickets_WithStubDB(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCustomerCancelledPaidOrder_HidesQRAndExposesSanitizedRefund(t *testing.T) {
+	savedDB := config.DB
+	defer func() { config.DB = savedDB }()
+
+	now := time.Now().UTC()
+	paidAt := now.Add(-2 * time.Hour)
+	procAt := now.Add(-15 * time.Minute)
+	eventStart := now.Add(48 * time.Hour)
+	reason := "Hujan deras dan petir di venue"
+	manualRef := "TRF-BCA-001"
+
+	state := &stubOrderDBState{
+		orderTotal: 1,
+		tickets: map[int64]stubOrderTicketRow{
+			4: {id: 4, eventID: 1, kategoriID: 1, venueAreaID: 4, harga: 150000, kuota: 100, terjual: 1},
+		},
+		eventsMap: map[int64]stubEventRow{
+			1: {id: 1, namaKonser: "Konser Dibatalkan", status: "cancelled", tanggalMulai: eventStart, venueID: 10},
+		},
+		venuesMap: map[int64]stubVenueRow{
+			10: {id: 10, nama: "Stadion Utama GBK", kota: "Jakarta"},
+		},
+		orders: []stubOrderRow{
+			{
+				id: 50, kodeOrder: "FTX-20261218-CANC50", userID: 10,
+				namaPemesan: "Budi", emailPemesan: "budi@example.com", noHP: "081234567890",
+				subtotal: 150000, adminFee: 7500, totalHarga: 157500,
+				status: "cancelled", salesChannel: "online", paidAt: &paidAt, createdAt: now, updatedAt: now,
+			},
+		},
+		orderItems: []stubOrderItemRow{
+			{id: 210, orderID: 50, eventTicketID: 4, namaTiket: "VIP - Tribun A", harga: 150000, quantity: 1, subtotal: 150000, createdAt: now},
+		},
+		ticketsList: []stubTicketRow{
+			{id: 950, orderItemID: 210, kodeTiket: "TIX-CANC-950", qrToken: "550e8400-e29b-41d4-a716-446655440950", status: "cancelled", issuedAt: &paidAt},
+		},
+		refundsList: []stubRefundRow{
+			{
+				id: 88, orderID: 50, refundType: "organizer_cancellation", refundChannel: "midtrans",
+				refundKey: "evt-1-ord-50-cancel", ticketAmount: 150000, adminFeeAmount: 7500,
+				totalRefundAmount: 157500, status: "succeeded", reason: &reason, manualReference: &manualRef,
+				requestedAt: now, processedAt: &procAt, createdAt: now,
+			},
+		},
+	}
+	setupStubOrderDB(t, state)
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error {
+		c.Locals("userID", 10)
+		c.Locals("userRole", "customer")
+		return c.Next()
+	})
+	app.Get("/api/orders", GetMyOrders)
+	app.Get("/api/orders/:id", GetMyOrderByID)
+	app.Get("/api/orders/:id/tickets", GetMyOrderTickets)
+	app.Get("/api/tickets/:identifier", GetMyTicketDetail)
+
+	// 1. Order list & detail expose event.status == cancelled, sanitized refund, and masked qr_token
+	respOrder, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/50", nil))
+	bOrder, _ := io.ReadAll(respOrder.Body)
+	if respOrder.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/orders/50 status = %d, body = %s", respOrder.StatusCode, string(bOrder))
+	}
+	for _, forbidden := range []string{`"failure_reason"`, `"requested_by"`, `"processed_by"`, "550e8400-e29b-41d4-a716-446655440950"} {
+		if strings.Contains(string(bOrder), forbidden) {
+			t.Errorf("GET /api/orders/50 leaked sensitive/QR field %s: %s", forbidden, string(bOrder))
+		}
+	}
+	var ordDetail customerOrderDetailResponse
+	if err := json.Unmarshal(bOrder, &ordDetail); err != nil {
+		t.Fatalf("unmarshal order detail error: %v", err)
+	}
+	if ordDetail.Data == nil || ordDetail.Data.Event == nil || ordDetail.Data.Event.Status != "cancelled" ||
+		ordDetail.Data.Refund == nil || ordDetail.Data.Refund.RefundKey != "evt-1-ord-50-cancel" ||
+		len(ordDetail.Data.Tickets) != 1 || ordDetail.Data.Tickets[0].QRToken != "" {
+		t.Errorf("unexpected cancelled order detail: %+v", ordDetail.Data)
+	}
+
+	// 2. Order tickets & ticket detail expose event_status, refund, and empty qr_token
+	respTix, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/orders/50/tickets", nil))
+	bTix, _ := io.ReadAll(respTix.Body)
+	if respTix.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/orders/50/tickets = %d, body = %s", respTix.StatusCode, string(bTix))
+	}
+	var tixList customerTicketListResponse
+	_ = json.Unmarshal(bTix, &tixList)
+	if len(tixList.Data) != 1 || tixList.Data[0].QRToken != "" || tixList.Data[0].EventStatus != "cancelled" || tixList.Data[0].Refund == nil {
+		t.Errorf("unexpected cancelled ticket list DTO: %+v", tixList.Data)
+	}
+
+	respOne, _ := app.Test(httptest.NewRequest(http.MethodGet, "/api/tickets/950", nil))
+	bOne, _ := io.ReadAll(respOne.Body)
+	if respOne.StatusCode != fiber.StatusOK {
+		t.Fatalf("GET /api/tickets/950 = %d, body = %s", respOne.StatusCode, string(bOne))
+	}
+	var oneTix customerTicketDetailResponse
+	_ = json.Unmarshal(bOne, &oneTix)
+	if oneTix.Data == nil || oneTix.Data.QRToken != "" || oneTix.Data.EventStatus != "cancelled" || oneTix.Data.Refund == nil {
+		t.Errorf("unexpected cancelled ticket detail DTO: %+v", oneTix.Data)
+	}
 }
