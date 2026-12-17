@@ -88,6 +88,11 @@ func (c *stubAvatarConn) ExecContext(_ context.Context, query string, args []dri
 				u.avatarURL = &sCopy
 			}
 		}
+		if rawNama, hasNama := cols["nama"]; hasNama {
+			if s, ok := rawNama.(string); ok {
+				u.nama = s
+			}
+		}
 		return driver.RowsAffected(1), nil
 	}
 	return driver.RowsAffected(1), nil
