@@ -50,7 +50,24 @@ type customerOrderEventDTO struct {
 	Foto           *string    `json:"foto,omitempty"`
 	TanggalMulai   time.Time  `json:"tanggal_mulai"`
 	TanggalSelesai *time.Time `json:"tanggal_selesai,omitempty"`
+	Status         string     `json:"status,omitempty"`
 	NamaVenue      string     `json:"nama_venue,omitempty"`
+}
+
+type customerOrderRefundDTO struct {
+	ID                int64         `json:"id"`
+	RefundType        string        `json:"refund_type"`
+	RefundChannel     string        `json:"refund_channel"`
+	RefundKey         string        `json:"refund_key"`
+	MidtransRefundID  *string       `json:"midtrans_refund_id,omitempty"`
+	TicketAmount      models.Rupiah `json:"ticket_amount"`
+	AdminFeeAmount    models.Rupiah `json:"admin_fee_amount"`
+	TotalRefundAmount models.Rupiah `json:"total_refund_amount"`
+	Status            string        `json:"status"`
+	Reason            *string       `json:"reason,omitempty"`
+	ManualReference   *string       `json:"manual_reference,omitempty"`
+	RequestedAt       time.Time     `json:"requested_at"`
+	ProcessedAt       *time.Time    `json:"processed_at,omitempty"`
 }
 
 type customerOrderVenueDTO struct {
@@ -112,6 +129,7 @@ type customerOrderSummaryDTO struct {
 	Event         *customerOrderEventDTO   `json:"event,omitempty"`
 	Venue         *customerOrderVenueDTO   `json:"venue,omitempty"`
 	Payment       *customerOrderPaymentDTO `json:"payment,omitempty"`
+	Refund        *customerOrderRefundDTO  `json:"refund,omitempty"`
 	OrderItems    []customerOrderItemDTO   `json:"order_items"`
 }
 
@@ -580,7 +598,7 @@ func preloadCustomerOrderRelations(db *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama_area, tipe")
 		}).
 		Preload("OrderItems.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
+			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, status, venue_id")
 		}).
 		Preload("OrderItems.EventTicket.Event.Venue", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama, kota")
@@ -650,6 +668,86 @@ func attachLatestPaymentsToOrders(db *gorm.DB, orders []models.Order) error {
 	return nil
 }
 
+func isNewerOrderRefund(candidate, current *models.Refund) bool {
+	if candidate == nil {
+		return false
+	}
+	if current == nil {
+		return true
+	}
+	candTime := candidate.CreatedAt.UTC()
+	currTime := current.CreatedAt.UTC()
+	if candTime.After(currTime) {
+		return true
+	}
+	if candTime.Before(currTime) {
+		return false
+	}
+	return candidate.ID > current.ID
+}
+
+func buildCustomerOrderRefundDTO(r *models.Refund) *customerOrderRefundDTO {
+	if r == nil {
+		return nil
+	}
+	return &customerOrderRefundDTO{
+		ID:                r.ID,
+		RefundType:        r.RefundType,
+		RefundChannel:     r.RefundChannel,
+		RefundKey:         r.RefundKey,
+		MidtransRefundID:  r.MidtransRefundID,
+		TicketAmount:      r.TicketAmount,
+		AdminFeeAmount:    r.AdminFeeAmount,
+		TotalRefundAmount: r.TotalRefundAmount,
+		Status:            r.Status,
+		Reason:            r.Reason,
+		ManualReference:   r.ManualReference,
+		RequestedAt:       r.RequestedAt,
+		ProcessedAt:       r.ProcessedAt,
+	}
+}
+
+func attachLatestRefundsToOrders(db *gorm.DB, orders []models.Order) (map[int64]*customerOrderRefundDTO, error) {
+	result := make(map[int64]*customerOrderRefundDTO)
+	if len(orders) == 0 {
+		return result, nil
+	}
+
+	orderIDSet := make(map[int64]bool, len(orders))
+	orderIDs := make([]int64, 0, len(orders))
+	for i := range orders {
+		if orders[i].ID > 0 && !orderIDSet[orders[i].ID] {
+			orderIDSet[orders[i].ID] = true
+			orderIDs = append(orderIDs, orders[i].ID)
+		}
+	}
+	if len(orderIDs) == 0 {
+		return result, nil
+	}
+
+	var refunds []models.Refund
+	if err := db.
+		Select("id, order_id, refund_type, refund_channel, refund_key, midtrans_refund_id, ticket_amount, admin_fee_amount, total_refund_amount, status, reason, manual_reference, requested_at, processed_at, created_at").
+		Where("order_id IN ?", orderIDs).
+		Order("created_at DESC, id DESC").
+		Find(&refunds).Error; err != nil {
+		return nil, err
+	}
+
+	latestByOrderID := make(map[int64]*models.Refund, len(orderIDs))
+	for i := range refunds {
+		candidate := &refunds[i]
+		if isNewerOrderRefund(candidate, latestByOrderID[candidate.OrderID]) {
+			latestByOrderID[candidate.OrderID] = candidate
+		}
+	}
+
+	for oid, latest := range latestByOrderID {
+		result[oid] = buildCustomerOrderRefundDTO(latest)
+	}
+	return result, nil
+}
+
 func extractEventAndVenueFromOrderItems(items []models.OrderItem) (*customerOrderEventDTO, *customerOrderVenueDTO) {
 	for _, item := range items {
 		if item.EventTicket == nil || item.EventTicket.Event == nil {
@@ -662,6 +760,7 @@ func extractEventAndVenueFromOrderItems(items []models.OrderItem) (*customerOrde
 			Foto:           ev.Foto,
 			TanggalMulai:   ev.TanggalMulai,
 			TanggalSelesai: ev.TanggalSelesai,
+			Status:         ev.Status,
 		}
 		var venueDTO *customerOrderVenueDTO
 		if ev.Venue != nil {
@@ -811,9 +910,18 @@ func GetMyOrders(c *fiber.Ctx) error {
 		})
 	}
 
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, orders)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund order",
+		})
+	}
+
 	result := make([]customerOrderSummaryDTO, 0, len(orders))
 	for _, ord := range orders {
-		result = append(result, buildCustomerOrderSummaryDTO(ord))
+		summary := buildCustomerOrderSummaryDTO(ord)
+		summary.Refund = refundsByOrderID[ord.ID]
+		result = append(result, summary)
 	}
 
 	return c.JSON(customerOrderListResponse{
@@ -874,8 +982,18 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 	}
 	order = singleOrder[0]
 
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, singleOrder)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund order",
+		})
+	}
+	orderRefund := refundsByOrderID[order.ID]
+
 	ticketDTOs := []customerOrderTicketDTO{}
-	if strings.EqualFold(strings.TrimSpace(order.Status), "paid") && len(order.OrderItems) > 0 {
+	isPaidOrder := strings.EqualFold(strings.TrimSpace(order.Status), "paid")
+	isCancelledPaidOrder := strings.EqualFold(strings.TrimSpace(order.Status), "cancelled") && (order.PaidAt != nil || orderRefund != nil)
+	if (isPaidOrder || isCancelledPaidOrder) && len(order.OrderItems) > 0 {
 		itemNamesByID := make(map[int64]string, len(order.OrderItems))
 		itemAreaTypesByID := make(map[int64]string, len(order.OrderItems))
 		itemIDs := make([]int64, 0, len(order.OrderItems))
@@ -907,11 +1025,15 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 				nomorKursi = &tk.VenueSeat.NomorKursi
 				barisKursi = tk.VenueSeat.Baris
 			}
+			qrToken := tk.QRToken
+			if strings.EqualFold(strings.TrimSpace(tk.Status), "cancelled") || strings.EqualFold(strings.TrimSpace(order.Status), "cancelled") {
+				qrToken = ""
+			}
 			ticketDTOs = append(ticketDTOs, customerOrderTicketDTO{
 				ID:          tk.ID,
 				OrderItemID: tk.OrderItemID,
 				KodeTiket:   tk.KodeTiket,
-				QRToken:     tk.QRToken,
+				QRToken:     qrToken,
 				Status:      tk.Status,
 				IssuedAt:    tk.IssuedAt,
 				UsedAt:      tk.UsedAt,
@@ -924,8 +1046,10 @@ func GetMyOrderByID(c *fiber.Ctx) error {
 		}
 	}
 
+	summary := buildCustomerOrderSummaryDTO(order)
+	summary.Refund = orderRefund
 	detail := customerOrderDetailDTO{
-		customerOrderSummaryDTO: buildCustomerOrderSummaryDTO(order),
+		customerOrderSummaryDTO: summary,
 		Tickets:                 ticketDTOs,
 	}
 
