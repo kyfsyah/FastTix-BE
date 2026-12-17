@@ -59,6 +59,7 @@ const (
 	midtransOutcomeSuccess
 	midtransOutcomePending
 	midtransOutcomeFailed
+	midtransOutcomeRefund
 )
 
 func classifyMidtransNotification(trxStatus, fraudStatus string) midtransNotificationOutcome {
@@ -81,6 +82,8 @@ func classifyMidtransNotification(trxStatus, fraudStatus string) midtransNotific
 		return midtransOutcomePending
 	case "deny", "cancel", "expire", "failure":
 		return midtransOutcomeFailed
+	case "refund", "partial_refund":
+		return midtransOutcomeRefund
 	default:
 		return midtransOutcomeIgnoreUnknown
 	}
@@ -375,6 +378,84 @@ func processMidtransStatusUpdate(
 			log.Printf("[MIDTRANS WEBHOOK INFO] status notifikasi belum dikenal order_id=%d payment_id=%d trx_status=%s fraud_status=%s",
 				lockedOrder.ID, lockedPayment.ID, trxStatus, fraudStatus)
 			respMessage = "Status notifikasi tidak memerlukan perubahan transaksi"
+			return nil
+		}
+
+		if outcome == midtransOutcomeRefund {
+			payUpdates := map[string]interface{}{}
+			applyMidtransMetadataUpdates(payUpdates, input, trxStatus, nowUTC)
+			if err := tx.Model(&models.Payment{}).Where("id = ?", lockedPayment.ID).Updates(payUpdates).Error; err != nil {
+				return err
+			}
+
+			var lockedRefunds []models.Refund
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("order_id = ? AND refund_channel = ?", lockedOrder.ID, "midtrans").
+				Order("id ASC").
+				Find(&lockedRefunds).Error; err != nil {
+				return err
+			}
+
+			if len(lockedRefunds) > 0 {
+				var refundIDsToMark []int64
+				for _, rf := range lockedRefunds {
+					if !strings.EqualFold(strings.TrimSpace(rf.Status), "succeeded") {
+						refundIDsToMark = append(refundIDsToMark, rf.ID)
+					}
+				}
+				if len(refundIDsToMark) > 0 {
+					if err := tx.Model(&models.Refund{}).
+						Where("id IN ?", refundIDsToMark).
+						Updates(map[string]interface{}{
+							"status":         "succeeded",
+							"failure_reason": nil,
+							"processed_at":   nowUTC,
+							"updated_at":     nowUTC,
+						}).Error; err != nil {
+						return err
+					}
+				}
+			} else if orderStatus == "paid" || orderStatus == "cancelled" {
+				var orderItems []models.OrderItem
+				if err := tx.Where("order_id = ?", lockedOrder.ID).Order("id ASC").Find(&orderItems).Error; err != nil {
+					return err
+				}
+				orderEvent, evErr := resolveOrderEvent(tx, orderItems)
+				if evErr == nil && orderEvent != nil {
+					refundKey := fmt.Sprintf("webhook-refund-%d-%d", lockedOrder.ID, lockedPayment.ID)
+					reasonText := "Refund diterima dari notifikasi Midtrans"
+					refundRow := models.Refund{
+						OrderID:              lockedOrder.ID,
+						PaymentID:            lockedPayment.ID,
+						EventID:              orderEvent.ID,
+						RefundType:           "organizer_cancellation",
+						RefundChannel:        "midtrans",
+						RefundKey:            refundKey,
+						TicketAmount:         lockedOrder.Subtotal,
+						AdminFeeAmount:       lockedOrder.AdminFee,
+						LateSettlementAmount: 0,
+						TotalRefundAmount:    lockedOrder.TotalHarga,
+						Status:               "succeeded",
+						Reason:               &reasonText,
+						RequestedAt:          nowUTC,
+						ProcessedAt:          &nowUTC,
+						CreatedAt:            nowUTC,
+						UpdatedAt:            nowUTC,
+					}
+					if err := tx.Create(&refundRow).Error; err != nil {
+						return err
+					}
+				}
+			}
+
+			if orderStatus == "paid" || orderStatus == "cancelled" {
+				if err := markOrderAndTicketsCancelledInTx(tx, lockedOrder.ID, nowUTC); err != nil {
+					return err
+				}
+				respData.OrderStatus = "cancelled"
+			}
+
+			respMessage = "Notifikasi refund Midtrans berhasil diproses"
 			return nil
 		}
 
