@@ -174,6 +174,7 @@ type stubOrderDBState struct {
 	orders         []stubOrderRow
 	orderItems     []stubOrderItemRow
 	paymentsList   []stubPaymentRow
+	refundsList    []stubRefundRow
 	eventsMap      map[int64]stubEventRow
 	venuesMap      map[int64]stubVenueRow
 	venueAreasMap  map[int64]stubVenueAreaRow
@@ -199,12 +200,31 @@ type stubPaymentRow struct {
 	createdAt         time.Time
 }
 
+type stubRefundRow struct {
+	id                int64
+	orderID           int64
+	refundType        string
+	refundChannel     string
+	refundKey         string
+	midtransRefundID  *string
+	ticketAmount      int64
+	adminFeeAmount    int64
+	totalRefundAmount int64
+	status            string
+	reason            *string
+	manualReference   *string
+	requestedAt       time.Time
+	processedAt       *time.Time
+	createdAt         time.Time
+}
+
 type stubEventRow struct {
 	id             int64
 	namaKonser     string
 	foto           string
 	tanggalMulai   time.Time
 	tanggalSelesai *time.Time
+	status         string
 	venueID        int64
 }
 
@@ -391,12 +411,16 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 						if ev.tanggalSelesai != nil {
 							endVal = *ev.tanggalSelesai
 						}
-						rows = append(rows, []driver.Value{ev.id, ev.namaKonser, ev.foto, ev.tanggalMulai, endVal, ev.venueID})
+						evStatus := ev.status
+						if evStatus == "" {
+							evStatus = "upcoming"
+						}
+						rows = append(rows, []driver.Value{ev.id, ev.namaKonser, ev.foto, ev.tanggalMulai, endVal, evStatus, ev.venueID})
 					}
 				}
 			}
 			return &stubGenericRows{
-				cols: []string{"id", "nama_konser", "foto", "tanggal_mulai", "tanggal_selesai", "venue_id"},
+				cols: []string{"id", "nama_konser", "foto", "tanggal_mulai", "tanggal_selesai", "status", "venue_id"},
 				rows: rows,
 			}, nil
 		}
@@ -454,6 +478,46 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 			rows: rows,
 		}, nil
 	}
+	if strings.Contains(qLower, `from "refunds"`) {
+		orderIDs := make(map[int64]bool)
+		for _, a := range args {
+			if oid, ok := a.Value.(int64); ok {
+				orderIDs[oid] = true
+			}
+		}
+		var rows [][]driver.Value
+		for _, rf := range c.state.refundsList {
+			if len(orderIDs) > 0 && !orderIDs[rf.orderID] {
+				continue
+			}
+			var midIDVal, reasonVal, manualVal, procAtVal driver.Value
+			if rf.midtransRefundID != nil {
+				midIDVal = *rf.midtransRefundID
+			}
+			if rf.reason != nil {
+				reasonVal = *rf.reason
+			}
+			if rf.manualReference != nil {
+				manualVal = *rf.manualReference
+			}
+			if rf.processedAt != nil {
+				procAtVal = *rf.processedAt
+			}
+			rows = append(rows, []driver.Value{
+				rf.id, rf.orderID, rf.refundType, rf.refundChannel, rf.refundKey,
+				midIDVal, rf.ticketAmount, rf.adminFeeAmount, rf.totalRefundAmount,
+				rf.status, reasonVal, manualVal, rf.requestedAt, procAtVal, rf.createdAt,
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{
+				"id", "order_id", "refund_type", "refund_channel", "refund_key",
+				"midtrans_refund_id", "ticket_amount", "admin_fee_amount", "total_refund_amount",
+				"status", "reason", "manual_reference", "requested_at", "processed_at", "created_at",
+			},
+			rows: rows,
+		}, nil
+	}
 	if strings.Contains(qLower, `from "tickets"`) {
 		c.state.ticketsQueried++
 		if strings.Contains(qLower, "join order_items") {
@@ -461,7 +525,18 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 			var filterStatus string
 			var filterTicketID *int64
 			var filterKodeTiket *string
-			if len(args) >= 3 {
+			if strings.Contains(qLower, "orders.paid_at is not null") {
+				if len(args) >= 2 {
+					if uid, ok := args[0].Value.(int64); ok {
+						filterUserID = uid
+					}
+					if tid, ok := args[1].Value.(int64); ok {
+						filterTicketID = &tid
+					} else if code, ok := args[1].Value.(string); ok {
+						filterKodeTiket = &code
+					}
+				}
+			} else if len(args) >= 3 {
 				if uid, ok := args[0].Value.(int64); ok {
 					filterUserID = uid
 				}
@@ -497,8 +572,19 @@ func (c *stubOrderConn) QueryContext(_ context.Context, query string, args []dri
 					continue
 				}
 				ord, okOrd := ordersByID[it.orderID]
-				if !okOrd || ord.userID != filterUserID || ord.status != filterStatus {
+				if !okOrd || ord.userID != filterUserID {
 					continue
+				}
+				if filterStatus != "" {
+					if ord.status != filterStatus {
+						continue
+					}
+				} else {
+					ordPaid := ord.status == "paid"
+					ordCancelledPaid := ord.status == "cancelled" && ord.paidAt != nil
+					if !ordPaid && !ordCancelledPaid {
+						continue
+					}
 				}
 				var venueSeatVal, issuedVal, usedVal driver.Value
 				if tk.venueSeatID != nil {
