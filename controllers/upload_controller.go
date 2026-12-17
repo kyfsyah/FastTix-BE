@@ -1,8 +1,10 @@
 package controllers
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,10 +24,16 @@ const (
 	bucketOrganizerPhotos = "organizer-photos"
 	bucketBandPhotos      = "band-photos"
 	bucketSingerPhotos    = "singer-photos"
+	bucketVenues          = "venues"
+	bucketAvatars         = "avatars"
 	maxUploadFileSize     = 5 * 1024 * 1024 // 5 MB
 )
 
-var uploadToSupabaseStorageFunc = config.UploadToSupabaseStorage
+var (
+	uploadToSupabaseStorageFunc   = config.UploadToSupabaseStorage
+	deleteFromSupabaseStorageFunc = config.DeleteFromSupabaseStorage
+	extractStorageObjectPathFunc  = config.ExtractSupabaseObjectPathFromPublicURL
+)
 
 var allowedUploadMIMETypes = map[string]string{
 	"image/jpeg": ".jpg",
@@ -98,6 +106,62 @@ func authorizeUploadAccess(c *fiber.Ctx, allowedOrgRoles ...string) (int, string
 	return 0, ""
 }
 
+func readValidatedUploadedImage(c *fiber.Ctx, fieldName string) ([]byte, string, string, int, string) {
+	fileHeader, err := c.FormFile(fieldName)
+	if err != nil || fileHeader == nil {
+		return nil, "", "", fiber.StatusBadRequest, "File foto wajib diunggah pada field 'file'"
+	}
+
+	if fileHeader.Size <= 0 {
+		return nil, "", "", fiber.StatusBadRequest, "File foto tidak boleh kosong"
+	}
+	if fileHeader.Size > maxUploadFileSize {
+		return nil, "", "", fiber.StatusRequestEntityTooLarge, "Ukuran file foto maksimal 5 MB"
+	}
+
+	src, err := fileHeader.Open()
+	if err != nil {
+		return nil, "", "", fiber.StatusBadRequest, "Gagal membaca file foto yang diunggah"
+	}
+	defer src.Close()
+
+	data, err := io.ReadAll(io.LimitReader(src, maxUploadFileSize+1))
+	if err != nil {
+		return nil, "", "", fiber.StatusBadRequest, "Gagal memproses isi file foto"
+	}
+	if len(data) == 0 {
+		return nil, "", "", fiber.StatusBadRequest, "File foto tidak boleh kosong"
+	}
+	if len(data) > maxUploadFileSize {
+		return nil, "", "", fiber.StatusRequestEntityTooLarge, "Ukuran file foto maksimal 5 MB"
+	}
+
+	detectedMIME := http.DetectContentType(data)
+	ext, allowed := allowedUploadMIMETypes[detectedMIME]
+	if !allowed {
+		return nil, "", "", fiber.StatusBadRequest, "Format file tidak didukung. Gunakan gambar JPEG, PNG, atau WebP"
+	}
+
+	return data, detectedMIME, ext, 0, ""
+}
+
+func cleanupStorageObjectIfOwned(ctx context.Context, bucket string, rawURL *string, skipIfEquals string) {
+	if rawURL == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(*rawURL)
+	if trimmed == "" || trimmed == strings.TrimSpace(skipIfEquals) {
+		return
+	}
+	objectPath, ok := extractStorageObjectPathFunc(trimmed, bucket)
+	if !ok {
+		return
+	}
+	if err := deleteFromSupabaseStorageFunc(ctx, bucket, objectPath); err != nil && !errors.Is(err, config.ErrStorageObjectNotFound) {
+		log.Printf("[STORAGE CLEANUP WARN] gagal menghapus file lama bucket=%s path=%s err=%v", bucket, objectPath, err)
+	}
+}
+
 func handlePhotoUpload(c *fiber.Ctx, bucket, successMessage string, allowedOrgRoles ...string) error {
 	if statusCode, errMsg := authorizeUploadAccess(c, allowedOrgRoles...); statusCode != 0 {
 		return c.Status(statusCode).JSON(models.ErrorResponse{
@@ -105,54 +169,10 @@ func handlePhotoUpload(c *fiber.Ctx, bucket, successMessage string, allowedOrgRo
 		})
 	}
 
-	fileHeader, err := c.FormFile("file")
-	if err != nil || fileHeader == nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "File foto wajib diunggah pada field 'file'",
-		})
-	}
-
-	if fileHeader.Size <= 0 {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "File foto tidak boleh kosong",
-		})
-	}
-	if fileHeader.Size > maxUploadFileSize {
-		return c.Status(fiber.StatusRequestEntityTooLarge).JSON(models.ErrorResponse{
-			Message: "Ukuran file foto maksimal 5 MB",
-		})
-	}
-
-	src, err := fileHeader.Open()
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Gagal membaca file foto yang diunggah",
-		})
-	}
-	defer src.Close()
-
-	data, err := io.ReadAll(io.LimitReader(src, maxUploadFileSize+1))
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Gagal memproses isi file foto",
-		})
-	}
-	if len(data) == 0 {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "File foto tidak boleh kosong",
-		})
-	}
-	if len(data) > maxUploadFileSize {
-		return c.Status(fiber.StatusRequestEntityTooLarge).JSON(models.ErrorResponse{
-			Message: "Ukuran file foto maksimal 5 MB",
-		})
-	}
-
-	detectedMIME := http.DetectContentType(data)
-	ext, allowed := allowedUploadMIMETypes[detectedMIME]
-	if !allowed {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Message: "Format file tidak didukung. Gunakan gambar JPEG, PNG, atau WebP",
+	data, detectedMIME, ext, statusCode, errMsg := readValidatedUploadedImage(c, "file")
+	if statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
 		})
 	}
 

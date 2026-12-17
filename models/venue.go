@@ -11,6 +11,7 @@ type Venue struct {
 	Negara         *string   `gorm:"column:negara" json:"negara,omitempty"`
 	Deskripsi      *string   `gorm:"column:deskripsi" json:"deskripsi,omitempty"`
 	Foto           *string   `gorm:"column:foto" json:"foto,omitempty"`
+	LayoutImageURL *string   `gorm:"column:layout_image_url" json:"layout_image_url,omitempty"`
 	KapasitasTotal int       `gorm:"column:kapasitas_total;not null" json:"kapasitas_total"`
 	CreatedAt      time.Time `gorm:"column:created_at;type:timestamptz;default:CURRENT_TIMESTAMP" json:"created_at,omitempty"`
 	UpdatedAt      time.Time `gorm:"column:updated_at;type:timestamptz;default:CURRENT_TIMESTAMP" json:"updated_at,omitempty"`

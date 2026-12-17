@@ -537,7 +537,7 @@ func Profile(c *fiber.Ctx) error {
 	// Ambil profil data user terbaru dari database
 	var user models.User
 	err := config.DB.WithContext(c.UserContext()).Table("users").
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Select("users.id, users.nama, users.email, users.no_hp, users.avatar_url, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
 		Joins("JOIN roles ON roles.id = users.role_id").
 		Where("users.id = ?", userID).
 		First(&user).Error

@@ -43,6 +43,9 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/refresh", refreshLimiter, controllers.RefreshToken)
 	api.Post("/logout", logoutLimiter, controllers.Logout)
 	api.Get("/profile", middleware.Protected, controllers.Profile)
+	api.Post("/profile/avatar", middleware.Protected, controllers.UploadMyAvatar)
+	api.Put("/profile/avatar", middleware.Protected, controllers.UploadMyAvatar)
+	api.Delete("/profile/avatar", middleware.Protected, controllers.DeleteMyAvatar)
 	api.Post("/change-password", middleware.Protected, changePasswordLimiter, controllers.ChangePassword)
 	api.Post("/forgot-password", forgotPasswordLimiter, controllers.ForgotPassword)
 	api.Post("/reset-password", resetPasswordLimiter, controllers.ResetPassword)
@@ -99,6 +102,9 @@ func SetupRoutes(app *fiber.App) {
 	api.Put("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.UpdateVenue)
 	api.Patch("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.PatchVenue)
 	api.Delete("/venues/:id", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenue)
+	api.Post("/venues/:id/layout", middleware.Protected, middleware.AdminOnly, controllers.UploadVenueLayout)
+	api.Put("/venues/:id/layout", middleware.Protected, middleware.AdminOnly, controllers.UploadVenueLayout)
+	api.Delete("/venues/:id/layout", middleware.Protected, middleware.AdminOnly, controllers.DeleteVenueLayout)
 
 	// Venue Area routes
 	api.Get("/venues/:venueId/areas", controllers.GetVenueAreas)

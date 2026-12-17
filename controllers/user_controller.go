@@ -82,7 +82,7 @@ func GetAllUsers(c *fiber.Ctx) error {
 
 	query := config.DB.WithContext(c.UserContext()).
 		Table("users").
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Select("users.id, users.nama, users.email, users.no_hp, users.avatar_url, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
 		Joins("JOIN roles ON roles.id = users.role_id")
 
 	if roleFilter != "" {
@@ -133,7 +133,7 @@ func GetUserByID(c *fiber.Ctx) error {
 	var user models.User
 	err = config.DB.WithContext(c.UserContext()).
 		Table("users").
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Select("users.id, users.nama, users.email, users.no_hp, users.avatar_url, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
 		Joins("JOIN roles ON roles.id = users.role_id").
 		Where("users.id = ?", id).
 		First(&user).Error
@@ -372,7 +372,7 @@ func UpdateUser(c *fiber.Ctx) error {
 	var existingUser models.User
 	err = config.DB.WithContext(c.UserContext()).
 		Table("users").
-		Select("users.id, users.nama, users.email, users.no_hp, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
+		Select("users.id, users.nama, users.email, users.no_hp, users.avatar_url, users.role_id, roles.nama_role as role, users.created_at, users.updated_at").
 		Joins("JOIN roles ON roles.id = users.role_id").
 		Where("users.id = ?", id).
 		First(&existingUser).Error

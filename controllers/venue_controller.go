@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"errors"
+	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -435,7 +437,177 @@ func DeleteVenue(c *fiber.Ctx) error {
 		})
 	}
 
+	cleanupStorageObjectIfOwned(c.UserContext(), bucketVenues, venue.LayoutImageURL, "")
+
 	return c.JSON(models.SuccessResponse{
 		Message: "Venue berhasil dihapus",
+	})
+}
+
+func slugifyVenueFolder(nama string, id int64) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(nama)) {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlphaNum {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return fmt.Sprintf("venue-%d", id)
+	}
+	return slug
+}
+
+// UploadVenueLayout - POST/PUT /api/venues/:id/layout (Protected + AdminOnly)
+func UploadVenueLayout(c *fiber.Ctx) error {
+	id, err := parseVenueIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	var venue models.Venue
+	if err := config.DB.WithContext(c.UserContext()).First(&venue, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Venue tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mencari data venue",
+		})
+	}
+
+	data, detectedMIME, ext, statusCode, errMsg := readValidatedUploadedImage(c, "file")
+	if statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	fileName, err := generateUploadFileName(ext)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menyiapkan nama file denah",
+		})
+	}
+
+	objectPath := fmt.Sprintf("%s/seating-plan-%s", slugifyVenueFolder(venue.Nama, venue.ID), fileName)
+	newURL, err := uploadToSupabaseStorageFunc(c.UserContext(), bucketVenues, objectPath, detectedMIME, data)
+	if err != nil {
+		log.Printf("[VENUE LAYOUT UPLOAD ERROR] venue_id=%d path=%s err=%v", id, objectPath, err)
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengunggah denah venue ke penyimpanan",
+		})
+	}
+
+	oldURL := venue.LayoutImageURL
+	now := time.Now()
+	if err := config.DB.WithContext(c.UserContext()).
+		Model(&models.Venue{}).
+		Where("id = ?", id).
+		Updates(map[string]interface{}{
+			"layout_image_url": newURL,
+			"updated_at":       now,
+		}).Error; err != nil {
+		newURLCopy := newURL
+		cleanupStorageObjectIfOwned(c.UserContext(), bucketVenues, &newURLCopy, "")
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menyimpan URL denah venue",
+		})
+	}
+
+	// Bersihkan file lama hanya setelah upload baru & pembaruan database berhasil.
+	cleanupStorageObjectIfOwned(c.UserContext(), bucketVenues, oldURL, newURL)
+
+	venue.LayoutImageURL = &newURL
+	venue.UpdatedAt = now
+	if err := config.DB.WithContext(c.UserContext()).Preload("Areas").First(&venue, id).Error; err != nil {
+		// Tetap kembalikan struct terbaru jika reload relasi gagal
+		venue.LayoutImageURL = &newURL
+	}
+
+	hadOld := oldURL != nil && strings.TrimSpace(*oldURL) != ""
+	respStatus := fiber.StatusOK
+	respMessage := "Denah venue berhasil diperbarui"
+	if !hadOld && c.Method() == fiber.MethodPost {
+		respStatus = fiber.StatusCreated
+		respMessage = "Denah venue berhasil diunggah"
+	}
+
+	return c.Status(respStatus).JSON(venueResponse{
+		Message: respMessage,
+		Data:    &venue,
+	})
+}
+
+// DeleteVenueLayout - DELETE /api/venues/:id/layout (Protected + AdminOnly)
+func DeleteVenueLayout(c *fiber.Ctx) error {
+	id, err := parseVenueIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	var venue models.Venue
+	if err := config.DB.WithContext(c.UserContext()).First(&venue, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Venue tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mencari data venue",
+		})
+	}
+
+	oldURL := venue.LayoutImageURL
+	now := time.Now()
+	if err := config.DB.WithContext(c.UserContext()).
+		Model(&models.Venue{}).
+		Where("id = ?", id).
+		Updates(map[string]interface{}{
+			"layout_image_url": nil,
+			"updated_at":       now,
+		}).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menghapus denah venue",
+		})
+	}
+
+	cleanupStorageObjectIfOwned(c.UserContext(), bucketVenues, oldURL, "")
+
+	venue.LayoutImageURL = nil
+	venue.UpdatedAt = now
+	if err := config.DB.WithContext(c.UserContext()).Preload("Areas").First(&venue, id).Error; err != nil {
+		venue.LayoutImageURL = nil
+	}
+
+	return c.JSON(venueResponse{
+		Message: "Denah venue berhasil dihapus",
+		Data:    &venue,
 	})
 }

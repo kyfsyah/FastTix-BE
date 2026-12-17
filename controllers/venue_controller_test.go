@@ -1,13 +1,26 @@
 package controllers
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"fasttix-backend/config"
 	"fasttix-backend/middleware"
 	"github.com/gofiber/fiber/v2"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestVenueControllers_ValidationAndDBGuards(t *testing.T) {
@@ -318,6 +331,303 @@ func TestVenueRoutes_Authorization(t *testing.T) {
 					t.Errorf("[%s] status = %d, expected %d", tc.name, resp.StatusCode, tc.expectedCode)
 				}
 			})
+		}
+	})
+}
+
+type stubVenueLayoutRow struct {
+	id             int64
+	nama           string
+	alamat         string
+	kota           string
+	kapasitasTotal int
+	layoutImageURL *string
+}
+
+type stubVenueLayoutDBState struct {
+	venues    map[int64]*stubVenueLayoutRow
+	updateErr error
+}
+
+var stubVenueLayoutDriverCounter atomic.Int64
+
+type stubVenueLayoutDriver struct {
+	state *stubVenueLayoutDBState
+}
+
+func (d *stubVenueLayoutDriver) Open(_ string) (driver.Conn, error) {
+	return &stubVenueLayoutConn{state: d.state}, nil
+}
+
+type stubVenueLayoutConn struct {
+	state *stubVenueLayoutDBState
+}
+
+func (c *stubVenueLayoutConn) Prepare(_ string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubVenueLayoutConn) Close() error              { return nil }
+func (c *stubVenueLayoutConn) Begin() (driver.Tx, error) { return &stubVenueAreaTx{}, nil }
+
+func (c *stubVenueLayoutConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, `update "venues"`) {
+		if c.state.updateErr != nil {
+			return nil, c.state.updateErr
+		}
+		cols := parseSetColumns(query, args)
+		rawID, ok := parseWhereClauseArg(reWhereIDArg, query, args)
+		if !ok && len(args) > 0 {
+			rawID = args[len(args)-1].Value
+		}
+		vid, ok := extractInt64FromDriverValue(rawID)
+		if !ok {
+			return driver.RowsAffected(0), nil
+		}
+		v, exists := c.state.venues[vid]
+		if !exists {
+			return driver.RowsAffected(0), nil
+		}
+		if rawLayout, hasLayout := cols["layout_image_url"]; hasLayout {
+			if rawLayout == nil {
+				v.layoutImageURL = nil
+			} else if s, ok := rawLayout.(string); ok {
+				sCopy := s
+				v.layoutImageURL = &sCopy
+			}
+		}
+		return driver.RowsAffected(1), nil
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *stubVenueLayoutConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &stubGenericRows{cols: []string{"version"}, rows: [][]driver.Value{{"PostgreSQL 15.0"}}}, nil
+	}
+	if strings.Contains(qLower, `from "venues"`) {
+		cols := []string{"id", "nama", "alamat", "kota", "layout_image_url", "kapasitas_total", "created_at", "updated_at"}
+		var vid int64
+		if len(args) >= 1 {
+			vid, _ = extractInt64FromDriverValue(args[0].Value)
+		}
+		v, exists := c.state.venues[vid]
+		if !exists {
+			return &stubGenericRows{cols: cols}, nil
+		}
+		var layoutVal driver.Value
+		if v.layoutImageURL != nil {
+			layoutVal = *v.layoutImageURL
+		}
+		return &stubGenericRows{
+			cols: cols,
+			rows: [][]driver.Value{{v.id, v.nama, v.alamat, v.kota, layoutVal, int64(v.kapasitasTotal), time.Now(), time.Now()}},
+		}, nil
+	}
+	return &stubGenericRows{cols: []string{"id"}}, nil
+}
+
+func setupStubVenueLayoutDB(t *testing.T, state *stubVenueLayoutDBState) {
+	t.Helper()
+	driverName := fmt.Sprintf("stub_venue_layout_pg_%d", stubVenueLayoutDriverCounter.Add(1))
+	sql.Register(driverName, &stubVenueLayoutDriver{state: state})
+	sqlDB, err := sql.Open(driverName, "dsn")
+	if err != nil {
+		t.Fatalf("open sql.DB: %v", err)
+	}
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("open gorm.DB: %v", err)
+	}
+	prevDB := config.DB
+	config.DB = gormDB
+	t.Cleanup(func() {
+		config.DB = prevDB
+		_ = sqlDB.Close()
+	})
+}
+
+func TestVenueLayoutEndpoints(t *testing.T) {
+	origUpload := uploadToSupabaseStorageFunc
+	origDelete := deleteFromSupabaseStorageFunc
+	origExtract := extractStorageObjectPathFunc
+	defer func() {
+		uploadToSupabaseStorageFunc = origUpload
+		deleteFromSupabaseStorageFunc = origDelete
+		extractStorageObjectPathFunc = origExtract
+	}()
+
+	t.Run("unauthorized and non-admin roles rejected (401/403)", func(t *testing.T) {
+		appNoAuth := fiber.New()
+		appNoAuth.Post("/api/venues/:id/layout", middleware.Protected, middleware.AdminOnly, UploadVenueLayout)
+		appNoAuth.Delete("/api/venues/:id/layout", middleware.Protected, middleware.AdminOnly, DeleteVenueLayout)
+		if resp, _ := appNoAuth.Test(httptest.NewRequest(http.MethodPost, "/api/venues/1/layout", nil)); resp.StatusCode != fiber.StatusUnauthorized {
+			t.Errorf("unauth POST layout = %d, expected 401", resp.StatusCode)
+		}
+
+		for _, role := range []string{"customer", "organizer"} {
+			appRole := fiber.New()
+			appRole.Use(func(c *fiber.Ctx) error {
+				c.Locals("userID", 5)
+				c.Locals("userRole", role)
+				return c.Next()
+			})
+			appRole.Post("/api/venues/:id/layout", middleware.AdminOnly, UploadVenueLayout)
+			appRole.Delete("/api/venues/:id/layout", middleware.AdminOnly, DeleteVenueLayout)
+
+			req := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "plan.png", samplePNGBytes(), nil)
+			if resp, _ := appRole.Test(req); resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("role %q POST layout = %d, expected 403", role, resp.StatusCode)
+			}
+			if resp, _ := appRole.Test(httptest.NewRequest(http.MethodDelete, "/api/venues/1/layout", nil)); resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("role %q DELETE layout = %d, expected 403", role, resp.StatusCode)
+			}
+		}
+	})
+
+	newAdminVenueApp := func() *fiber.App {
+		app := fiber.New(fiber.Config{BodyLimit: 6 * 1024 * 1024})
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", 1)
+			c.Locals("userRole", "admin")
+			return c.Next()
+		})
+		app.Post("/api/venues/:id/layout", UploadVenueLayout)
+		app.Put("/api/venues/:id/layout", UploadVenueLayout)
+		app.Delete("/api/venues/:id/layout", DeleteVenueLayout)
+		return app
+	}
+
+	t.Run("upload layout succeeds in venues/<slug>/ folder and returns updated venue", func(t *testing.T) {
+		state := &stubVenueLayoutDBState{
+			venues: map[int64]*stubVenueLayoutRow{
+				1: {id: 1, nama: "Indonesia Arena", alamat: "Senayan", kota: "Jakarta", kapasitasTotal: 16500},
+			},
+		}
+		setupStubVenueLayoutDB(t, state)
+
+		var gotBucket, gotPath, gotMIME string
+		uploadToSupabaseStorageFunc = func(_ context.Context, bucket, fileName, contentType string, _ []byte) (string, error) {
+			gotBucket = bucket
+			gotPath = fileName
+			gotMIME = contentType
+			return fmt.Sprintf("https://demo.supabase.co/storage/v1/object/public/%s/%s", bucket, fileName), nil
+		}
+
+		app := newAdminVenueApp()
+		req := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "seating-plan.png", samplePNGBytes(), nil)
+		resp, _ := app.Test(req)
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusCreated {
+			t.Fatalf("status = %d, expected 201, body = %s", resp.StatusCode, string(b))
+		}
+		if gotBucket != "venues" || !strings.HasPrefix(gotPath, "indonesia-arena/seating-plan-") || gotMIME != "image/png" {
+			t.Errorf("unexpected upload params: bucket=%q path=%q mime=%q", gotBucket, gotPath, gotMIME)
+		}
+		if state.venues[1].layoutImageURL == nil || !strings.Contains(*state.venues[1].layoutImageURL, "venues/indonesia-arena/seating-plan-") {
+			t.Errorf("venue layout_image_url not updated: %v", state.venues[1].layoutImageURL)
+		}
+
+		var parsed venueResponse
+		_ = json.Unmarshal(b, &parsed)
+		if parsed.Data == nil || parsed.Data.LayoutImageURL == nil || *parsed.Data.LayoutImageURL != *state.venues[1].layoutImageURL {
+			t.Errorf("unexpected response: %+v", parsed)
+		}
+	})
+
+	t.Run("replace layout updates URL and removes old file, delete removes layout cleanly", func(t *testing.T) {
+		oldLayout := "https://demo.supabase.co/storage/v1/object/public/venues/indonesia-arena/seating-plan-old.png"
+		state := &stubVenueLayoutDBState{
+			venues: map[int64]*stubVenueLayoutRow{
+				1: {id: 1, nama: "Indonesia Arena", alamat: "Senayan", kota: "Jakarta", kapasitasTotal: 16500, layoutImageURL: &oldLayout},
+			},
+		}
+		setupStubVenueLayoutDB(t, state)
+		t.Setenv("SUPABASE_URL", "https://demo.supabase.co")
+		t.Setenv("SUPABASE_SERVICE_ROLE_KEY", "dummy-key")
+		extractStorageObjectPathFunc = config.ExtractSupabaseObjectPathFromPublicURL
+
+		var deleted []string
+		uploadToSupabaseStorageFunc = func(_ context.Context, bucket, fileName, _ string, _ []byte) (string, error) {
+			return fmt.Sprintf("https://demo.supabase.co/storage/v1/object/public/%s/%s", bucket, fileName), nil
+		}
+		deleteFromSupabaseStorageFunc = func(_ context.Context, bucket, objectPath string) error {
+			deleted = append(deleted, bucket+"/"+objectPath)
+			return nil
+		}
+
+		app := newAdminVenueApp()
+		req := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "seating-plan-new.webp", sampleWEBPBytes(), nil)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("replace status = %d, expected 200, body = %s", resp.StatusCode, string(b))
+		}
+		if len(deleted) != 1 || deleted[0] != "venues/indonesia-arena/seating-plan-old.png" {
+			t.Errorf("expected old layout deleted, got %v", deleted)
+		}
+
+		// Delete layout
+		deleted = nil
+		respDel, _ := app.Test(httptest.NewRequest(http.MethodDelete, "/api/venues/1/layout", nil))
+		if respDel.StatusCode != fiber.StatusOK {
+			t.Fatalf("delete layout status = %d, expected 200", respDel.StatusCode)
+		}
+		if state.venues[1].layoutImageURL != nil {
+			t.Errorf("expected layoutImageURL nil after delete")
+		}
+		if len(deleted) != 1 || !strings.HasPrefix(deleted[0], "venues/indonesia-arena/seating-plan-") {
+			t.Errorf("expected uploaded layout deleted on DELETE, got %v", deleted)
+		}
+	})
+
+	t.Run("failed layout upload keeps old URL intact and invalid format/size rejected", func(t *testing.T) {
+		oldLayout := "https://demo.supabase.co/storage/v1/object/public/venues/indonesia-arena/seating-plan-keep.png"
+		state := &stubVenueLayoutDBState{
+			venues: map[int64]*stubVenueLayoutRow{
+				1: {id: 1, nama: "Indonesia Arena", alamat: "Senayan", kota: "Jakarta", kapasitasTotal: 16500, layoutImageURL: &oldLayout},
+			},
+		}
+		setupStubVenueLayoutDB(t, state)
+		t.Setenv("SUPABASE_URL", "https://demo.supabase.co")
+		t.Setenv("SUPABASE_SERVICE_ROLE_KEY", "dummy-key")
+		extractStorageObjectPathFunc = config.ExtractSupabaseObjectPathFromPublicURL
+
+		deleteCalled := false
+		uploadToSupabaseStorageFunc = func(_ context.Context, _, _, _ string, _ []byte) (string, error) {
+			return "", errors.New("supabase upload failure")
+		}
+		deleteFromSupabaseStorageFunc = func(_ context.Context, _, _ string) error {
+			deleteCalled = true
+			return nil
+		}
+
+		app := newAdminVenueApp()
+		reqFail := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "new.jpg", sampleJPEGBytes(), nil)
+		respFail, _ := app.Test(reqFail)
+		if respFail.StatusCode != fiber.StatusInternalServerError {
+			t.Errorf("upload failure = %d, expected 500", respFail.StatusCode)
+		}
+		if deleteCalled || state.venues[1].layoutImageURL == nil || *state.venues[1].layoutImageURL != oldLayout {
+			t.Errorf("old layout damaged after failed upload: deleteCalled=%v url=%v", deleteCalled, state.venues[1].layoutImageURL)
+		}
+
+		badMIME := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "bad.png", []byte("plain text spoof"), nil)
+		if respBad, _ := app.Test(badMIME); respBad.StatusCode != fiber.StatusBadRequest {
+			t.Errorf("invalid MIME = %d, expected 400", respBad.StatusCode)
+		}
+
+		oversize := append(samplePNGBytes(), make([]byte, maxUploadFileSize)...)
+		bigReq := buildMultipartUploadRequest(t, "/api/venues/1/layout", "file", "big.png", oversize, nil)
+		if respBig, _ := app.Test(bigReq); respBig.StatusCode != fiber.StatusRequestEntityTooLarge {
+			t.Errorf("oversized layout = %d, expected 413", respBig.StatusCode)
 		}
 	})
 }

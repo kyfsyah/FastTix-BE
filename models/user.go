@@ -19,6 +19,7 @@ type User struct {
 	Email     string    `gorm:"column:email;unique;not null" json:"email"`
 	Password  string    `gorm:"column:password;not null" json:"-"`   // tidak dikembalikan ke JSON
 	NoHP      *string   `gorm:"column:no_hp" json:"no_hp,omitempty"` // nullable di database
+	AvatarURL *string   `gorm:"column:avatar_url" json:"avatar_url,omitempty"`
 	RoleID    int       `gorm:"column:role_id;not null" json:"role_id"`
 	Role      string    `gorm:"->" json:"role,omitempty"` // populated dari JOIN
 	RoleData  *Role     `gorm:"foreignKey:RoleID" json:"role_data,omitempty"`
