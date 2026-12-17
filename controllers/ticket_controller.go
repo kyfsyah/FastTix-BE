@@ -27,13 +27,15 @@ type customerTicketItemDTO struct {
 	Status         string     `json:"status"`
 	IssuedAt       *time.Time `json:"issued_at,omitempty"`
 	UsedAt         *time.Time `json:"used_at,omitempty"`
-	NamaTiket      string     `json:"nama_tiket"`
-	NamaKonser     string     `json:"nama_konser,omitempty"`
-	FotoKonser     *string    `json:"foto_konser,omitempty"`
-	TanggalMulai   *time.Time `json:"tanggal_mulai,omitempty"`
-	TanggalSelesai *time.Time `json:"tanggal_selesai,omitempty"`
-	NamaVenue      string     `json:"nama_venue,omitempty"`
-	KotaVenue      string     `json:"kota_venue,omitempty"`
+	NamaTiket      string                  `json:"nama_tiket"`
+	NamaKonser     string                  `json:"nama_konser,omitempty"`
+	EventStatus    string                  `json:"event_status,omitempty"`
+	FotoKonser     *string                 `json:"foto_konser,omitempty"`
+	TanggalMulai   *time.Time              `json:"tanggal_mulai,omitempty"`
+	TanggalSelesai *time.Time              `json:"tanggal_selesai,omitempty"`
+	NamaVenue      string                  `json:"nama_venue,omitempty"`
+	KotaVenue      string                  `json:"kota_venue,omitempty"`
+	Refund         *customerOrderRefundDTO `json:"refund,omitempty"`
 }
 
 type customerTicketListResponse struct {
@@ -80,7 +82,20 @@ func parseTicketIdentifier(raw string) (*int64, *string, error) {
 	return nil, &trimmed, nil
 }
 
-func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, namaTiket, tipeArea string, ev *customerOrderEventDTO, venue *customerOrderVenueDTO) customerTicketItemDTO {
+func buildCustomerTicketDTO(
+	ticket models.Ticket,
+	orderID int64,
+	kodeOrder, orderStatus, namaTiket, tipeArea string,
+	ev *customerOrderEventDTO,
+	venue *customerOrderVenueDTO,
+	refund *customerOrderRefundDTO,
+) customerTicketItemDTO {
+	qrToken := ticket.QRToken
+	if strings.EqualFold(strings.TrimSpace(ticket.Status), "cancelled") ||
+		strings.EqualFold(strings.TrimSpace(orderStatus), "cancelled") ||
+		(ev != nil && strings.EqualFold(strings.TrimSpace(ev.Status), "cancelled")) {
+		qrToken = ""
+	}
 	dto := customerTicketItemDTO{
 		ID:          ticket.ID,
 		OrderID:     orderID,
@@ -89,11 +104,12 @@ func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, nama
 		TipeArea:    tipeArea,
 		KodeOrder:   kodeOrder,
 		KodeTiket:   ticket.KodeTiket,
-		QRToken:     ticket.QRToken,
+		QRToken:     qrToken,
 		Status:      ticket.Status,
 		IssuedAt:    ticket.IssuedAt,
 		UsedAt:      ticket.UsedAt,
 		NamaTiket:   namaTiket,
+		Refund:      refund,
 	}
 	if ticket.VenueSeat != nil {
 		nomor := ticket.VenueSeat.NomorKursi
@@ -102,6 +118,7 @@ func buildCustomerTicketDTO(ticket models.Ticket, orderID int64, kodeOrder, nama
 	}
 	if ev != nil {
 		dto.NamaKonser = ev.NamaKonser
+		dto.EventStatus = ev.Status
 		dto.FotoKonser = ev.Foto
 		mulai := ev.TanggalMulai
 		dto.TanggalMulai = &mulai
@@ -151,7 +168,7 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 			return tx.Select("id, nama_area, tipe")
 		}).
 		Preload("OrderItems.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
+			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, status, venue_id")
 		}).
 		Preload("OrderItems.EventTicket.Event.Venue", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama, kota")
@@ -168,7 +185,17 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 		})
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(order.Status), "paid") || len(order.OrderItems) == 0 {
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, []models.Order{order})
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund order",
+		})
+	}
+	orderRefund := refundsByOrderID[order.ID]
+
+	isPaidOrder := strings.EqualFold(strings.TrimSpace(order.Status), "paid")
+	isCancelledPaidOrder := strings.EqualFold(strings.TrimSpace(order.Status), "cancelled") && (order.PaidAt != nil || orderRefund != nil)
+	if (!isPaidOrder && !isCancelledPaidOrder) || len(order.OrderItems) == 0 {
 		return c.JSON(customerTicketListResponse{
 			Message: "Daftar tiket order berhasil diambil",
 			Data:    []customerTicketItemDTO{},
@@ -202,7 +229,7 @@ func GetMyOrderTickets(c *fiber.Ctx) error {
 	evDTO, venueDTO := extractEventAndVenueFromOrderItems(order.OrderItems)
 	result := make([]customerTicketItemDTO, 0, len(tickets))
 	for _, tk := range tickets {
-		result = append(result, buildCustomerTicketDTO(tk, order.ID, order.KodeOrder, itemNamesByID[tk.OrderItemID], itemAreaTypesByID[tk.OrderItemID], evDTO, venueDTO))
+		result = append(result, buildCustomerTicketDTO(tk, order.ID, order.KodeOrder, order.Status, itemNamesByID[tk.OrderItemID], itemAreaTypesByID[tk.OrderItemID], evDTO, venueDTO, orderRefund))
 	}
 
 	return c.JSON(customerTicketListResponse{
@@ -238,7 +265,7 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 	q := db.Model(&models.Ticket{}).
 		Joins("JOIN order_items ON order_items.id = tickets.order_item_id").
 		Joins("JOIN orders ON orders.id = order_items.order_id").
-		Where("orders.user_id = ? AND orders.status = ?", customerID, "paid").
+		Where("orders.user_id = ? AND (orders.status = 'paid' OR (orders.status = 'cancelled' AND orders.paid_at IS NOT NULL))", customerID).
 		Preload("VenueSeat", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, venue_area_id, nomor_kursi, baris")
 		}).
@@ -246,7 +273,7 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 			return tx.Select("id, order_id, event_ticket_id, nama_tiket")
 		}).
 		Preload("OrderItem.Order", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, kode_order, status")
+			return tx.Select("id, kode_order, status, paid_at")
 		}).
 		Preload("OrderItem.EventTicket", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, event_id, venue_area_id")
@@ -255,7 +282,7 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 			return tx.Select("id, nama_area, tipe")
 		}).
 		Preload("OrderItem.EventTicket.Event", func(tx *gorm.DB) *gorm.DB {
-			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, venue_id")
+			return tx.Select("id, nama_konser, foto, tanggal_mulai, tanggal_selesai, status, venue_id")
 		}).
 		Preload("OrderItem.EventTicket.Event.Venue", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, nama, kota")
@@ -279,9 +306,24 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 		})
 	}
 
-	if ticket.OrderItem == nil || ticket.OrderItem.Order == nil || !strings.EqualFold(strings.TrimSpace(ticket.OrderItem.Order.Status), "paid") {
+	if ticket.OrderItem == nil || ticket.OrderItem.Order == nil {
 		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
 			Message: "Tiket tidak ditemukan",
+		})
+	}
+	ord := ticket.OrderItem.Order
+	ordIsPaid := strings.EqualFold(strings.TrimSpace(ord.Status), "paid")
+	ordIsCancelledPaid := strings.EqualFold(strings.TrimSpace(ord.Status), "cancelled") && ord.PaidAt != nil
+	if !ordIsPaid && !ordIsCancelledPaid {
+		return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+			Message: "Tiket tidak ditemukan",
+		})
+	}
+
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, []models.Order{*ord})
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund tiket",
 		})
 	}
 
@@ -292,12 +334,14 @@ func GetMyTicketDetail(c *fiber.Ctx) error {
 	evDTO, venueDTO := extractEventAndVenueFromOrderItems([]models.OrderItem{*ticket.OrderItem})
 	dto := buildCustomerTicketDTO(
 		ticket,
-		ticket.OrderItem.Order.ID,
-		ticket.OrderItem.Order.KodeOrder,
+		ord.ID,
+		ord.KodeOrder,
+		ord.Status,
 		ticket.OrderItem.NamaTiket,
 		tipeArea,
 		evDTO,
 		venueDTO,
+		refundsByOrderID[ord.ID],
 	)
 
 	return c.JSON(customerTicketDetailResponse{
