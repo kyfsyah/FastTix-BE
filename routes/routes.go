@@ -43,6 +43,8 @@ func SetupRoutes(app *fiber.App) {
 	api.Post("/refresh", refreshLimiter, controllers.RefreshToken)
 	api.Post("/logout", logoutLimiter, controllers.Logout)
 	api.Get("/profile", middleware.Protected, controllers.Profile)
+	api.Put("/profile", middleware.Protected, controllers.UpdateProfile)
+	api.Patch("/profile", middleware.Protected, controllers.UpdateProfile)
 	api.Post("/profile/avatar", middleware.Protected, controllers.UploadMyAvatar)
 	api.Put("/profile/avatar", middleware.Protected, controllers.UploadMyAvatar)
 	api.Delete("/profile/avatar", middleware.Protected, controllers.DeleteMyAvatar)
