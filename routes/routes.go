@@ -72,7 +72,12 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/organizer/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetOrganizerEvents)
 	api.Post("/events", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateEvent)
 	api.Put("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.UpdateEvent)
+	api.Post("/events/:id/cancel", middleware.Protected, middleware.AdminOrOrganizer, controllers.CancelEventAndRefund)
+	api.Get("/events/:id/refunds", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetEventRefunds)
 	api.Delete("/events/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.DeleteEvent)
+
+	// Refund routes (Protected + AdminOrOrganizer)
+	api.Post("/refunds/:id/process", middleware.Protected, middleware.AdminOrOrganizer, controllers.ProcessRefund)
 
 	// Event Category routes
 	api.Get("/event-categories", controllers.GetAllEventCategories)
