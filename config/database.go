@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"fasttix-backend/models"
 	"github.com/joho/godotenv"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -50,6 +51,11 @@ func ConnectDB() {
 	}
 
 	DB = db
+	if !db.Migrator().HasTable(&models.Refund{}) || !db.Migrator().HasTable(&models.RefundItem{}) {
+		if err := db.AutoMigrate(&models.Refund{}, &models.RefundItem{}); err != nil {
+			log.Printf("Peringatan auto-migrate tabel refund: %v", err)
+		}
+	}
 	log.Println("Successfully connected to Supabase PostgreSQL using GORM!")
 }
 
