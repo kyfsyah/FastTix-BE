@@ -46,6 +46,8 @@ type stubWebhookDBState struct {
 	orderItems         []stubPayOrderItemRow
 	eventStatus        string
 	payments           map[int64]stubPayPaymentRow
+	refunds            map[int64]stubRefundDBRow
+	nextRefundID       int64
 	tickets            []stubWebhookTicketRow
 	nextTicketID       int64
 	commitCount        int
@@ -61,6 +63,8 @@ func newStubWebhookDBState() *stubWebhookDBState {
 		orders:       make(map[int64]stubPayOrderRow),
 		eventStatus:  "ongoing",
 		payments:     make(map[int64]stubPayPaymentRow),
+		refunds:      make(map[int64]stubRefundDBRow),
+		nextRefundID: 1,
 		nextTicketID: 1,
 	}
 }
@@ -84,8 +88,10 @@ type stubWebhookTx struct {
 	conn          *stubWebhookConn
 	stageOrders   map[int64]stubPayOrderRow
 	stagePayments map[int64]stubPayPaymentRow
+	stageRefunds  map[int64]stubRefundDBRow
 	stageTickets  []stubWebhookTicketRow
 	stageNextTID  int64
+	stageNextRID  int64
 }
 
 func cloneWebhookOrders(src map[int64]stubPayOrderRow) map[int64]stubPayOrderRow {
@@ -110,6 +116,14 @@ func cloneWebhookTickets(src []stubWebhookTicketRow) []stubWebhookTicketRow {
 	return dst
 }
 
+func cloneWebhookRefunds(src map[int64]stubRefundDBRow) map[int64]stubRefundDBRow {
+	dst := make(map[int64]stubRefundDBRow, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 func (c *stubWebhookConn) Prepare(_ string) (driver.Stmt, error) {
 	return nil, errors.New("not implemented")
 }
@@ -127,8 +141,10 @@ func (c *stubWebhookConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver
 		conn:          c,
 		stageOrders:   cloneWebhookOrders(c.state.orders),
 		stagePayments: cloneWebhookPayments(c.state.payments),
+		stageRefunds:  cloneWebhookRefunds(c.state.refunds),
 		stageTickets:  cloneWebhookTickets(c.state.tickets),
 		stageNextTID:  c.state.nextTicketID,
+		stageNextRID:  c.state.nextRefundID,
 	}
 	c.state.mu.Unlock()
 	c.tx = tx
@@ -139,8 +155,10 @@ func (t *stubWebhookTx) Commit() error {
 	t.conn.state.mu.Lock()
 	t.conn.state.orders = t.stageOrders
 	t.conn.state.payments = t.stagePayments
+	t.conn.state.refunds = t.stageRefunds
 	t.conn.state.tickets = t.stageTickets
 	t.conn.state.nextTicketID = t.stageNextTID
+	t.conn.state.nextRefundID = t.stageNextRID
 	t.conn.state.commitCount++
 	t.conn.state.mu.Unlock()
 	t.conn.tx = nil
@@ -176,6 +194,13 @@ func (c *stubWebhookConn) activeTickets() []stubWebhookTicketRow {
 		return c.tx.stageTickets
 	}
 	return c.state.tickets
+}
+
+func (c *stubWebhookConn) activeRefunds() map[int64]stubRefundDBRow {
+	if c.tx != nil {
+		return c.tx.stageRefunds
+	}
+	return c.state.refunds
 }
 
 var reSQLParamAssign = regexp.MustCompile(`(?:"?([a-zA-Z0-9_]+)"?)\s*=\s*\$(\d+)`)
@@ -301,6 +326,68 @@ func (c *stubWebhookConn) ExecContext(_ context.Context, query string, args []dr
 		}
 		ordersMap[targetID] = ord
 		return driver.RowsAffected(1), nil
+	}
+
+	if strings.Contains(qLower, `update "tickets"`) {
+		setMap, _, err := extractUpdateClauseValues(query, args)
+		if err != nil {
+			return nil, err
+		}
+		targetIDs := extractWhereIntIDs(query, args)
+		tks := c.activeTickets()
+		var affected int64
+		for i := range tks {
+			if len(targetIDs) > 0 && !targetIDs[tks[i].orderItemID] {
+				continue
+			}
+			if st, ok := setMap["status"].(string); ok {
+				tks[i].status = st
+			}
+			if tm, ok := setMap["updated_at"].(time.Time); ok {
+				tks[i].updatedAt = &tm
+			}
+			affected++
+		}
+		if c.tx != nil {
+			c.tx.stageTickets = tks
+		} else {
+			c.state.tickets = tks
+		}
+		return driver.RowsAffected(affected), nil
+	}
+
+	if strings.Contains(qLower, `update "refunds"`) {
+		setMap, _, err := extractUpdateClauseValues(query, args)
+		if err != nil {
+			return nil, err
+		}
+		targetIDs := extractWhereIntIDs(query, args)
+		rfMap := c.activeRefunds()
+		var affected int64
+		for rid, rf := range rfMap {
+			if len(targetIDs) > 0 && !targetIDs[rid] {
+				continue
+			}
+			for col, val := range setMap {
+				switch col {
+				case "status":
+					if s, ok := val.(string); ok {
+						rf.status = s
+					}
+				case "failure_reason":
+					rf.failureReason = driverValStringPtr(val)
+				case "processed_at":
+					rf.processedAt = driverValTimePtr(val)
+				case "updated_at":
+					if tm, ok := val.(time.Time); ok {
+						rf.updatedAt = tm
+					}
+				}
+			}
+			rfMap[rid] = rf
+			affected++
+		}
+		return driver.RowsAffected(affected), nil
 	}
 
 	return driver.RowsAffected(1), nil
@@ -438,6 +525,46 @@ func (c *stubWebhookConn) QueryContext(_ context.Context, query string, args []d
 		}, nil
 	}
 
+	if strings.Contains(qLower, `from "refunds"`) {
+		var oid int64
+		var ch string
+		if len(args) >= 2 {
+			oid = driverValInt64(args[0].Value)
+			ch, _ = args[1].Value.(string)
+		}
+		var rows [][]driver.Value
+		for _, rf := range c.activeRefunds() {
+			if (oid > 0 && rf.orderID != oid) || (ch != "" && rf.refundChannel != ch) {
+				continue
+			}
+			var reqByVal, procByVal driver.Value
+			if rf.requestedBy != nil {
+				reqByVal = int64(*rf.requestedBy)
+			}
+			if rf.processedBy != nil {
+				procByVal = int64(*rf.processedBy)
+			}
+			rows = append(rows, []driver.Value{
+				rf.id, rf.orderID, rf.paymentID, int64(rf.eventID), reqByVal, procByVal,
+				rf.refundType, rf.refundChannel, rf.refundKey, stringPtrDriverVal(rf.midtransRefundID),
+				rf.ticketAmount, rf.adminFeeAmount, rf.lateSettlementAmount, rf.totalRefundAmount,
+				rf.status, stringPtrDriverVal(rf.reason), stringPtrDriverVal(rf.manualReference),
+				stringPtrDriverVal(rf.failureReason), rf.requestedAt, timePtrDriverVal(rf.processedAt),
+				rf.createdAt, rf.updatedAt,
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{
+				"id", "order_id", "payment_id", "event_id", "requested_by", "processed_by",
+				"refund_type", "refund_channel", "refund_key", "midtrans_refund_id",
+				"ticket_amount", "admin_fee_amount", "late_settlement_amount", "total_refund_amount",
+				"status", "reason", "manual_reference", "failure_reason", "requested_at", "processed_at",
+				"created_at", "updated_at",
+			},
+			rows: rows,
+		}, nil
+	}
+
 	if strings.Contains(qLower, `from "orders"`) {
 		var targetID int64
 		if len(args) >= 1 {
@@ -471,6 +598,14 @@ func (c *stubWebhookConn) QueryContext(_ context.Context, query string, args []d
 			targetOrderID, _ = args[0].Value.(int64)
 		}
 		var rows [][]driver.Value
+		if strings.Contains(qLower, `select "id" from`) || strings.Contains(qLower, "select id from") {
+			for _, it := range c.state.orderItems {
+				if it.orderID == targetOrderID {
+					rows = append(rows, []driver.Value{it.id})
+				}
+			}
+			return &stubGenericRows{cols: []string{"id"}, rows: rows}, nil
+		}
 		for _, it := range c.state.orderItems {
 			if it.orderID == targetOrderID {
 				rows = append(rows, []driver.Value{
@@ -1020,6 +1155,58 @@ func TestHandleMidtransNotification_AllScenarios(t *testing.T) {
 			if len(state.tickets) != 0 {
 				t.Errorf("[%s] duplicate webhook must issue 0 tickets, got %d", evStatus, len(state.tickets))
 			}
+		}
+	})
+
+	t.Run("18. refund webhook reconciles processing midtrans refund to succeeded and marks order and tickets cancelled idempotently", func(t *testing.T) {
+		setupWebhookEnv(t)
+		app := newWebhookApp()
+
+		paidAt := time.Now().UTC().Add(-1 * time.Hour)
+		midID := "FTX-20261215-REFUND-180"
+		state := seedPendingOrderAndPayment(180, 1800, midID, 315000, "paid", "verified")
+		ord := state.orders[180]
+		ord.paidAt = &paidAt
+		state.orders[180] = ord
+		state.tickets = []stubWebhookTicketRow{
+			{id: 1, orderItemID: 201, kodeTiket: "TIX-REF-1", qrToken: "550e8400-e29b-41d4-a716-446655440999", status: "valid", issuedAt: &paidAt},
+		}
+		reason := "Event dibatalkan"
+		state.refunds[77] = stubRefundDBRow{
+			id: 77, orderID: 180, paymentID: 1800, eventID: 7,
+			refundType: "organizer_cancellation", refundChannel: "midtrans",
+			refundKey: "evt-7-ord-180-cancel", ticketAmount: 300000, adminFeeAmount: 15000,
+			totalRefundAmount: 315000, status: "processing", reason: &reason,
+			requestedAt: paidAt, createdAt: paidAt, updatedAt: paidAt,
+		}
+		setupStubWebhookDB(t, state)
+
+		body := buildSignedMidtransWebhookPayload(t, midID, "200", "315000.00", "refund", "accept", "trx-refund-180", "qris", "2026-12-15 22:00:00", sigSecret)
+		req1 := httptest.NewRequest(http.MethodPost, "/api/payments/midtrans/notification", strings.NewReader(body))
+		req1.Header.Set("Content-Type", "application/json")
+		resp1, _ := app.Test(req1)
+		if resp1.StatusCode != fiber.StatusOK {
+			b1, _ := io.ReadAll(resp1.Body)
+			t.Fatalf("refund webhook status = %d, expected 200, body = %s", resp1.StatusCode, string(b1))
+		}
+
+		if state.refunds[77].status != "succeeded" || state.refunds[77].processedAt == nil {
+			t.Errorf("expected refund 77 succeeded with processed_at, got %+v", state.refunds[77])
+		}
+		if state.orders[180].status != "cancelled" || state.tickets[0].status != "cancelled" {
+			t.Errorf("expected order and ticket cancelled, got order=%q ticket=%q", state.orders[180].status, state.tickets[0].status)
+		}
+
+		// Duplicate partial_refund stays idempotent
+		body2 := buildSignedMidtransWebhookPayload(t, midID, "200", "315000.00", "partial_refund", "accept", "trx-refund-180", "qris", "2026-12-15 22:00:00", sigSecret)
+		req2 := httptest.NewRequest(http.MethodPost, "/api/payments/midtrans/notification", strings.NewReader(body2))
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, _ := app.Test(req2)
+		if resp2.StatusCode != fiber.StatusOK {
+			t.Fatalf("duplicate refund webhook status = %d", resp2.StatusCode)
+		}
+		if state.refunds[77].status != "succeeded" || state.orders[180].status != "cancelled" {
+			t.Errorf("duplicate refund webhook mutated state unexpectedly")
 		}
 	})
 }
