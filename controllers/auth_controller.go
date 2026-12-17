@@ -561,6 +561,84 @@ func Profile(c *fiber.Ctx) error {
 	})
 }
 
+type updateProfileRequest struct {
+	Nama *string `json:"nama"`
+}
+
+// UpdateProfile - PUT/PATCH /api/profile (Protected, memperbarui nama pengguna yang login)
+func UpdateProfile(c *fiber.Ctx) error {
+	userID, ok := c.Locals("userID").(int)
+	if !ok || userID <= 0 {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Unauthorized: Sesi pengguna tidak valid",
+		})
+	}
+
+	req := new(updateProfileRequest)
+	if err := c.BodyParser(req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Format request tidak valid",
+		})
+	}
+
+	if req.Nama == nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Nama wajib diisi",
+		})
+	}
+
+	cleanName := strings.TrimSpace(*req.Nama)
+	if cleanName == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Nama wajib diisi",
+		})
+	}
+	if utf8.RuneCountInString(cleanName) > 150 {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Nama maksimal 150 karakter",
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	user, err := loadAuthenticatedProfileUser(c, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Pengguna tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil profil pengguna",
+		})
+	}
+
+	now := time.Now()
+	if err := config.DB.WithContext(c.UserContext()).
+		Model(&models.User{}).
+		Where("id = ?", userID).
+		Updates(map[string]interface{}{
+			"nama":       cleanName,
+			"updated_at": now,
+		}).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal memperbarui profil pengguna",
+		})
+	}
+
+	user.Nama = cleanName
+	user.UpdatedAt = now
+
+	return c.JSON(models.ProfileResponse{
+		Message: "Profil berhasil diperbarui",
+		User:    *user,
+	})
+}
+
 func isValidEmail(email string) bool {
 	regex := regexp.MustCompile(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`)
 	return regex.MatchString(email)
