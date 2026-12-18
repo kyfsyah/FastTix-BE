@@ -75,6 +75,318 @@ var validOfflinePaymentMethods = map[string]bool{
 	"transfer": true,
 }
 
+var validOfflineOrderStatusFilters = map[string]bool{
+	"pending":   true,
+	"paid":      true,
+	"cancelled": true,
+	"expired":   true,
+}
+
+var offlineOrderAllowedOrgRoles = []string{"owner", "admin", "event_manager", "ticketing"}
+
+// GetOrganizerOfflineOrders - GET /api/organizer/orders (Protected + AdminOrOrganizer)
+func GetOrganizerOfflineOrders(c *fiber.Ctx) error {
+	actorID, actorRole := getAuthUser(c)
+	if actorID <= 0 || actorRole == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Unauthorized: Sesi autentikasi tidak ditemukan",
+		})
+	}
+	if !middleware.IsGlobalAdmin(actorRole) && actorRole != "organizer" {
+		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+			Message: "Forbidden: Anda tidak memiliki izin untuk melihat daftar order offline",
+		})
+	}
+
+	page, limit, offset, err := parseOrderPagination(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	statusParam := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if statusParam != "" && !validOfflineOrderStatusFilters[statusParam] {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: "Parameter status tidak valid (pilih: pending, paid, cancelled, atau expired)",
+		})
+	}
+
+	var eventIDFilter int
+	if rawEventID := strings.TrimSpace(c.Query("event_id")); rawEventID != "" {
+		parsedEventID, err := strconv.Atoi(rawEventID)
+		if err != nil || parsedEventID <= 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Message: "Parameter event_id harus berupa bilangan bulat positif",
+			})
+		}
+		eventIDFilter = parsedEventID
+	}
+
+	searchParam := strings.ToLower(strings.TrimSpace(c.Query("q")))
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	db := config.DB.WithContext(c.UserContext())
+
+	var scopedOrganizerIDs []int
+	if eventIDFilter > 0 {
+		var filterEvent models.Event
+		if err := db.First(&filterEvent, eventIDFilter).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+					Message: "Konser tidak ditemukan",
+				})
+			}
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memeriksa data konser",
+			})
+		}
+		if statusCode, errMsg := authorizeEventTicketWrite(c, &filterEvent, offlineOrderAllowedOrgRoles...); statusCode != 0 {
+			return c.Status(statusCode).JSON(models.ErrorResponse{
+				Message: errMsg,
+			})
+		}
+	} else if !middleware.IsGlobalAdmin(actorRole) {
+		if err := db.Table("organizer_members").
+			Joins("JOIN organizers ON organizers.id = organizer_members.organizer_id").
+			Where(
+				"organizer_members.user_id = ? AND LOWER(TRIM(organizer_members.status)) = ? AND LOWER(TRIM(organizers.status)) = ? AND LOWER(TRIM(organizer_members.role)) IN ?",
+				actorID,
+				"active",
+				"active",
+				offlineOrderAllowedOrgRoles,
+			).
+			Pluck("organizer_members.organizer_id", &scopedOrganizerIDs).Error; err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memeriksa data keanggotaan organizer",
+			})
+		}
+
+		if len(scopedOrganizerIDs) == 0 {
+			return c.JSON(customerOrderListResponse{
+				Message: "Data order offline berhasil diambil",
+				Data:    []customerOrderSummaryDTO{},
+				Pagination: paginationMeta{
+					Page:       page,
+					Limit:      limit,
+					Total:      0,
+					TotalPages: 0,
+				},
+			})
+		}
+	}
+
+	applyFilters := func(tx *gorm.DB) *gorm.DB {
+		q := tx.Where("LOWER(TRIM(orders.sales_channel)) = ?", "offline")
+		if statusParam != "" {
+			q = q.Where("LOWER(TRIM(orders.status)) = ?", statusParam)
+		}
+		if eventIDFilter > 0 {
+			q = q.Where(
+				"EXISTS (SELECT 1 FROM order_items oi JOIN event_tickets et ON et.id = oi.event_ticket_id WHERE oi.order_id = orders.id AND et.event_id = ?)",
+				eventIDFilter,
+			)
+		} else if !middleware.IsGlobalAdmin(actorRole) {
+			q = q.Where(
+				"EXISTS (SELECT 1 FROM order_items oi JOIN event_tickets et ON et.id = oi.event_ticket_id JOIN events ev ON ev.id = et.event_id WHERE oi.order_id = orders.id AND ev.organizer_id IN ?)",
+				scopedOrganizerIDs,
+			)
+		}
+		if searchParam != "" {
+			pattern := "%" + searchParam + "%"
+			q = q.Where(
+				"(LOWER(orders.kode_order) LIKE ? OR LOWER(orders.nama_pemesan) LIKE ? OR LOWER(orders.email_pemesan) LIKE ? OR LOWER(orders.no_hp) LIKE ?)",
+				pattern, pattern, pattern, pattern,
+			)
+		}
+		return q
+	}
+
+	var total int64
+	if err := applyFilters(db.Model(&models.Order{})).Count(&total).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal menghitung total data order offline",
+		})
+	}
+
+	var totalPages int64
+	if total > 0 {
+		totalPages = (total + int64(limit) - 1) / int64(limit)
+	}
+
+	if total == 0 {
+		return c.JSON(customerOrderListResponse{
+			Message: "Data order offline berhasil diambil",
+			Data:    []customerOrderSummaryDTO{},
+			Pagination: paginationMeta{
+				Page:       page,
+				Limit:      limit,
+				Total:      0,
+				TotalPages: 0,
+			},
+		})
+	}
+
+	var orders []models.Order
+	if err := applyFilters(preloadCustomerOrderRelations(db)).
+		Order("orders.created_at DESC, orders.id DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&orders).Error; err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data order offline",
+		})
+	}
+
+	if err := attachLatestPaymentsToOrders(db, orders); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data pembayaran order offline",
+		})
+	}
+
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, orders)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund order offline",
+		})
+	}
+
+	result := make([]customerOrderSummaryDTO, 0, len(orders))
+	for _, ord := range orders {
+		summary := buildCustomerOrderSummaryDTO(ord)
+		summary.Refund = refundsByOrderID[ord.ID]
+		result = append(result, summary)
+	}
+
+	return c.JSON(customerOrderListResponse{
+		Message: "Data order offline berhasil diambil",
+		Data:    result,
+		Pagination: paginationMeta{
+			Page:       page,
+			Limit:      limit,
+			Total:      total,
+			TotalPages: totalPages,
+		},
+	})
+}
+
+// GetOrganizerOfflineOrderByID - GET /api/organizer/orders/:id (Protected + AdminOrOrganizer)
+func GetOrganizerOfflineOrderByID(c *fiber.Ctx) error {
+	actorID, actorRole := getAuthUser(c)
+	if actorID <= 0 || actorRole == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.ErrorResponse{
+			Message: "Unauthorized: Sesi autentikasi tidak ditemukan",
+		})
+	}
+	if !middleware.IsGlobalAdmin(actorRole) && actorRole != "organizer" {
+		return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+			Message: "Forbidden: Anda tidak memiliki izin untuk melihat detail order offline",
+		})
+	}
+
+	orderID, err := parseOrderIDParam(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Message: err.Error(),
+		})
+	}
+
+	if config.DB == nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Layanan database tidak tersedia",
+		})
+	}
+
+	db := config.DB.WithContext(c.UserContext())
+
+	var order models.Order
+	if err := preloadCustomerOrderRelations(db).
+		Where("id = ? AND LOWER(TRIM(sales_channel)) = ?", orderID, "offline").
+		First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Order offline tidak ditemukan",
+			})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil detail order offline",
+		})
+	}
+
+	event, err := resolveOrderEvent(db, order.OrderItems)
+	if err != nil {
+		switch {
+		case errors.Is(err, errConfirmOrderItemsEmpty):
+			if !middleware.IsGlobalAdmin(actorRole) {
+				return c.Status(fiber.StatusForbidden).JSON(models.ErrorResponse{
+					Message: "Forbidden: Event pemilik pesanan tidak dapat diverifikasi",
+				})
+			}
+			return c.Status(fiber.StatusConflict).JSON(models.ErrorResponse{
+				Message: "Order tidak memiliki item tiket",
+			})
+		case errors.Is(err, errOrderTicketNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Tiket event pada order tidak ditemukan",
+			})
+		case errors.Is(err, errOrderEventNotFound):
+			return c.Status(fiber.StatusNotFound).JSON(models.ErrorResponse{
+				Message: "Konser tidak ditemukan",
+			})
+		default:
+			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+				Message: "Gagal memverifikasi event pemilik order",
+			})
+		}
+	}
+
+	if statusCode, errMsg := authorizeEventTicketWrite(c, event, offlineOrderAllowedOrgRoles...); statusCode != 0 {
+		return c.Status(statusCode).JSON(models.ErrorResponse{
+			Message: errMsg,
+		})
+	}
+
+	singleOrder := []models.Order{order}
+	if err := attachLatestPaymentsToOrders(db, singleOrder); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data pembayaran order offline",
+		})
+	}
+	order = singleOrder[0]
+
+	refundsByOrderID, err := attachLatestRefundsToOrders(db, singleOrder)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data refund order offline",
+		})
+	}
+	orderRefund := refundsByOrderID[order.ID]
+
+	ticketDTOs, err := buildOrderDetailTicketsDTO(db, order, orderRefund)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+			Message: "Gagal mengambil data tiket order offline",
+		})
+	}
+
+	summary := buildCustomerOrderSummaryDTO(order)
+	summary.Refund = orderRefund
+	detail := customerOrderDetailDTO{
+		customerOrderSummaryDTO: summary,
+		Tickets:                 ticketDTOs,
+	}
+
+	return c.JSON(customerOrderDetailResponse{
+		Message: "Detail order offline berhasil diambil",
+		Data:    &detail,
+	})
+}
+
 // CreateOfflineOrder - POST /api/organizer/orders (Protected + AdminOrOrganizer)
 func CreateOfflineOrder(c *fiber.Ctx) error {
 	actorID, actorRole := getAuthUser(c)

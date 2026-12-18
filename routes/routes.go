@@ -165,6 +165,8 @@ func SetupRoutes(app *fiber.App) {
 	api.Get("/tickets/:identifier", middleware.Protected, controllers.GetMyTicketDetail)
 
 	// Organizer Offline Order routes (Protected + AdminOrOrganizer)
+	api.Get("/organizer/orders", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetOrganizerOfflineOrders)
+	api.Get("/organizer/orders/:id", middleware.Protected, middleware.AdminOrOrganizer, controllers.GetOrganizerOfflineOrderByID)
 	api.Post("/organizer/orders", middleware.Protected, middleware.AdminOrOrganizer, controllers.CreateOfflineOrder)
 	api.Post("/organizer/orders/:id/confirm-payment", middleware.Protected, middleware.AdminOrOrganizer, controllers.ConfirmOfflineOrderPayment)
 

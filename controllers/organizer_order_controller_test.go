@@ -1814,3 +1814,712 @@ func derefInt64(p *int64) interface{} {
 	}
 	return *p
 }
+
+func TestGetOrganizerOfflineOrders_AuthorizationAndValidation(t *testing.T) {
+	originalDB := config.DB
+	t.Cleanup(func() { config.DB = originalDB })
+
+	newApp := func(userID int, role string) *fiber.App {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			if userID > 0 {
+				c.Locals("userID", userID)
+			}
+			if role != "" {
+				c.Locals("userRole", role)
+			}
+			return c.Next()
+		})
+		app.Get("/api/organizer/orders", GetOrganizerOfflineOrders)
+		app.Get("/api/organizer/orders/:id", GetOrganizerOfflineOrderByID)
+		return app
+	}
+
+	t.Run("missing auth session returns 401", func(t *testing.T) {
+		app := newApp(0, "")
+		for _, path := range []string{"/api/organizer/orders", "/api/organizer/orders/1"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("app.Test error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusUnauthorized {
+				t.Errorf("GET %s status = %d, expected 401", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("customer role rejected with 403", func(t *testing.T) {
+		app := newApp(10, "customer")
+		for _, path := range []string{"/api/organizer/orders", "/api/organizer/orders/1"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("app.Test error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("GET %s status = %d, expected 403", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("invalid list query params return 400", func(t *testing.T) {
+		config.DB = nil
+		app := newApp(50, "organizer")
+		cases := []string{
+			"/api/organizer/orders?page=0",
+			"/api/organizer/orders?limit=0",
+			"/api/organizer/orders?limit=abc",
+			"/api/organizer/orders?status=invalid",
+			"/api/organizer/orders?event_id=abc",
+			"/api/organizer/orders?event_id=0",
+		}
+		for _, path := range cases {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("app.Test error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusBadRequest {
+				t.Errorf("GET %s status = %d, expected 400", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("invalid order id param returns 400", func(t *testing.T) {
+		app := newApp(50, "organizer")
+		for _, path := range []string{
+			"/api/organizer/orders/0",
+			"/api/organizer/orders/-5",
+			"/api/organizer/orders/notanumber",
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("app.Test error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusBadRequest {
+				t.Errorf("GET %s status = %d, expected 400", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("nil DB returns 500", func(t *testing.T) {
+		config.DB = nil
+		app := newApp(50, "organizer")
+		for _, path := range []string{"/api/organizer/orders", "/api/organizer/orders/1"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("app.Test error: %v", err)
+			}
+			if resp.StatusCode != fiber.StatusInternalServerError {
+				t.Errorf("GET %s status = %d, expected 500", path, resp.StatusCode)
+			}
+		}
+	})
+}
+
+type stubOrgReadOrderRow struct {
+	id           int64
+	kodeOrder    string
+	userID       *int64
+	namaPemesan  string
+	emailPemesan string
+	noHP         string
+	subtotal     int64
+	adminFee     int64
+	totalHarga   int64
+	status       string
+	salesChannel string
+	createdBy    *int64
+	paidAt       *time.Time
+	createdAt    time.Time
+	updatedAt    time.Time
+}
+
+type stubOrgReadOrderItemRow struct {
+	id            int64
+	orderID       int64
+	eventTicketID int64
+	namaTiket     string
+	harga         int64
+	quantity      int
+	subtotal      int64
+	createdAt     time.Time
+}
+
+type stubOrgReadPaymentRow struct {
+	id                int64
+	orderID           int64
+	metodePembayaran  string
+	jumlahBayar       int64
+	status            string
+	paymentType       string
+	transactionStatus string
+	createdAt         time.Time
+}
+
+type stubOrgReadTicketRow struct {
+	id          int64
+	orderItemID int64
+	kodeTiket   string
+	qrToken     string
+	status      string
+	venueSeatID *int64
+	issuedAt    *time.Time
+}
+
+type stubOrgReadSeatRow struct {
+	id          int64
+	venueAreaID int64
+	nomorKursi  string
+	baris       *string
+}
+
+type stubOrgReadDBState struct {
+	scopedOrganizerIDs []int64
+	memberExists       bool
+	memberRole         string
+	memberStatus       string
+	orgStatus          string
+	eventID            int64
+	eventOrgID         int64
+	eventStatus        string
+	eventNama          string
+	eventTicketID      int64
+	venueAreaID        int64
+	venueID            int64
+	orders             []stubOrgReadOrderRow
+	orderItems         []stubOrgReadOrderItemRow
+	payments           []stubOrgReadPaymentRow
+	tickets            []stubOrgReadTicketRow
+	seats              map[int64]stubOrgReadSeatRow
+	lastCountQuery     string
+	lastListQuery      string
+}
+
+type stubOrgReadDriver struct {
+	state *stubOrgReadDBState
+}
+
+func (d *stubOrgReadDriver) Open(_ string) (driver.Conn, error) {
+	return &stubOrgReadConn{state: d.state}, nil
+}
+
+type stubOrgReadConn struct {
+	state *stubOrgReadDBState
+}
+
+func (c *stubOrgReadConn) Prepare(_ string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *stubOrgReadConn) Close() error { return nil }
+func (c *stubOrgReadConn) Begin() (driver.Tx, error) {
+	return &stubOfflineOrderTx{state: &stubOfflineOrderDBState{}}, nil
+}
+func (c *stubOrgReadConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
+}
+
+func (c *stubOrgReadConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	qLower := strings.ToLower(query)
+	if strings.Contains(qLower, "version()") {
+		return &stubGenericRows{cols: []string{"version"}, rows: [][]driver.Value{{"PostgreSQL 15.0"}}}, nil
+	}
+	if strings.Contains(qLower, `from "organizer_members"`) || strings.Contains(qLower, "from organizer_members") {
+		selectPart := strings.SplitN(qLower, "from", 2)[0]
+		if !strings.Contains(selectPart, "role") && strings.Contains(qLower, "join organizers") {
+			rows := make([][]driver.Value, 0, len(c.state.scopedOrganizerIDs))
+			for _, oid := range c.state.scopedOrganizerIDs {
+				rows = append(rows, []driver.Value{oid})
+			}
+			return &stubGenericRows{cols: []string{"organizer_id"}, rows: rows}, nil
+		}
+		if !c.state.memberExists {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "organizer_id", "user_id", "role", "status"},
+			rows: [][]driver.Value{{int64(1), c.state.eventOrgID, int64(50), c.state.memberRole, c.state.memberStatus}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "organizers"`) {
+		return &stubGenericRows{
+			cols: []string{"id", "nama_organizer", "status"},
+			rows: [][]driver.Value{{c.state.eventOrgID, "FastTix Org", c.state.orgStatus}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "events"`) {
+		if c.state.eventID == 0 {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		idArgs := args
+		if strings.Contains(qLower, "limit") && len(args) >= 2 {
+			idArgs = args[:len(args)-1]
+		}
+		matched := len(idArgs) == 0
+		for _, a := range idArgs {
+			if id, ok := extractInt64FromDriverValue(a.Value); ok && id == c.state.eventID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return &stubGenericRows{cols: []string{"id"}}, nil
+		}
+		evStatus := c.state.eventStatus
+		if evStatus == "" {
+			evStatus = "ongoing"
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "organizer_id", "nama_konser", "foto", "tanggal_mulai", "tanggal_selesai", "status", "penjualan_dibuka", "venue_id"},
+			rows: [][]driver.Value{{c.state.eventID, c.state.eventOrgID, c.state.eventNama, "", time.Now().UTC(), nil, evStatus, true, c.state.venueID}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "venues"`) {
+		return &stubGenericRows{
+			cols: []string{"id", "nama", "kota"},
+			rows: [][]driver.Value{{c.state.venueID, "Indonesia Arena", "Jakarta"}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "venue_areas"`) {
+		return &stubGenericRows{
+			cols: []string{"id", "venue_id", "nama_area", "tipe", "kapasitas", "created_at"},
+			rows: [][]driver.Value{{c.state.venueAreaID, c.state.venueID, "CAT 1", "seating", int64(500), time.Now().UTC()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "ticket_categories"`) {
+		return &stubGenericRows{
+			cols: []string{"id", "nama_kategori", "created_at", "updated_at"},
+			rows: [][]driver.Value{{int64(1), "Regular", time.Now().UTC(), time.Now().UTC()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "event_tickets"`) {
+		etID := c.state.eventTicketID
+		if etID == 0 {
+			etID = 7
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "event_id", "kategori_id", "venue_area_id", "harga", "kuota", "terjual", "created_at", "updated_at"},
+			rows: [][]driver.Value{{etID, c.state.eventID, int64(1), c.state.venueAreaID, int64(250000), int64(100), int64(2), time.Now().UTC(), time.Now().UTC()}},
+		}, nil
+	}
+	if strings.Contains(qLower, `from "orders"`) {
+		if strings.Contains(qLower, "count(") {
+			c.state.lastCountQuery = query
+			var cnt int64
+			for _, o := range c.state.orders {
+				if strings.EqualFold(strings.TrimSpace(o.salesChannel), "offline") {
+					cnt++
+				}
+			}
+			return &stubGenericRows{cols: []string{"count"}, rows: [][]driver.Value{{cnt}}}, nil
+		}
+		c.state.lastListQuery = query
+		var filterOrderID *int64
+		if strings.Contains(qLower, "where id =") && len(args) >= 1 {
+			if oid, ok := extractInt64FromDriverValue(args[0].Value); ok {
+				filterOrderID = &oid
+			}
+		}
+		var rows [][]driver.Value
+		for _, o := range c.state.orders {
+			if !strings.EqualFold(strings.TrimSpace(o.salesChannel), "offline") {
+				continue
+			}
+			if filterOrderID != nil && o.id != *filterOrderID {
+				continue
+			}
+			var uidVal, paidVal, cbVal driver.Value
+			if o.userID != nil {
+				uidVal = *o.userID
+			}
+			if o.paidAt != nil {
+				paidVal = *o.paidAt
+			}
+			if o.createdBy != nil {
+				cbVal = *o.createdBy
+			}
+			rows = append(rows, []driver.Value{
+				o.id, o.kodeOrder, uidVal, o.namaPemesan, o.emailPemesan, o.noHP,
+				o.subtotal, o.adminFee, o.totalHarga, o.status, o.salesChannel, cbVal, nil, paidVal, o.createdAt, o.updatedAt,
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "kode_order", "user_id", "nama_pemesan", "email_pemesan", "no_hp", "subtotal", "admin_fee", "total_harga", "status", "sales_channel", "created_by", "expired_at", "paid_at", "created_at", "updated_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "order_items"`) {
+		orderIDs := make(map[int64]bool)
+		for _, id := range collectInt64Args(args) {
+			orderIDs[id] = true
+		}
+		var rows [][]driver.Value
+		for _, it := range c.state.orderItems {
+			if len(orderIDs) > 0 && !orderIDs[it.orderID] {
+				continue
+			}
+			rows = append(rows, []driver.Value{
+				it.id, it.orderID, it.eventTicketID, it.namaTiket, it.harga, it.quantity, it.subtotal, it.createdAt,
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "order_id", "event_ticket_id", "nama_tiket", "harga", "quantity", "subtotal", "created_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "payments"`) {
+		orderIDs := make(map[int64]bool)
+		for _, id := range collectInt64Args(args) {
+			orderIDs[id] = true
+		}
+		var rows [][]driver.Value
+		for _, p := range c.state.payments {
+			if len(orderIDs) > 0 && !orderIDs[p.orderID] {
+				continue
+			}
+			var payTypeVal, trxStatusVal driver.Value
+			if p.paymentType != "" {
+				payTypeVal = p.paymentType
+			}
+			if p.transactionStatus != "" {
+				trxStatusVal = p.transactionStatus
+			}
+			rows = append(rows, []driver.Value{
+				p.id, p.orderID, p.metodePembayaran, p.jumlahBayar, p.status,
+				payTypeVal, trxStatusVal, p.createdAt,
+			})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "order_id", "metode_pembayaran", "jumlah_bayar", "status", "payment_type", "transaction_status", "created_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "tickets"`) {
+		itemIDs := make(map[int64]bool)
+		for _, id := range collectInt64Args(args) {
+			itemIDs[id] = true
+		}
+		var rows [][]driver.Value
+		for _, tk := range c.state.tickets {
+			if len(itemIDs) > 0 && !itemIDs[tk.orderItemID] {
+				continue
+			}
+			var seatVal, issuedVal driver.Value
+			if tk.venueSeatID != nil {
+				seatVal = *tk.venueSeatID
+			}
+			if tk.issuedAt != nil {
+				issuedVal = *tk.issuedAt
+			}
+			rows = append(rows, []driver.Value{tk.id, tk.orderItemID, tk.kodeTiket, tk.qrToken, tk.status, seatVal, issuedVal, nil})
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "order_item_id", "kode_tiket", "qr_token", "status", "venue_seat_id", "issued_at", "used_at"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(qLower, `from "venue_seats"`) {
+		var rows [][]driver.Value
+		for _, id := range collectInt64Args(args) {
+			if seat, ok := c.state.seats[id]; ok {
+				var barisVal driver.Value
+				if seat.baris != nil {
+					barisVal = *seat.baris
+				}
+				rows = append(rows, []driver.Value{seat.id, seat.venueAreaID, seat.nomorKursi, barisVal})
+			}
+		}
+		return &stubGenericRows{
+			cols: []string{"id", "venue_area_id", "nomor_kursi", "baris"},
+			rows: rows,
+		}, nil
+	}
+	return &stubGenericRows{cols: []string{"id"}}, nil
+}
+
+var stubOrgReadSeq int64
+
+func setupStubOrgReadDB(t *testing.T, state *stubOrgReadDBState) {
+	t.Helper()
+	originalDB := config.DB
+	t.Cleanup(func() { config.DB = originalDB })
+
+	stubOrgReadSeq++
+	driverName := fmt.Sprintf("stub_org_read_pg_%d", stubOrgReadSeq)
+	sql.Register(driverName, &stubOrgReadDriver{state: state})
+	sqlDB, err := sql.Open(driverName, "dsn")
+	if err != nil {
+		t.Fatalf("failed opening stub sql DB: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	gdb, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed opening gorm DB: %v", err)
+	}
+	config.DB = gdb
+}
+
+func TestGetOrganizerOfflineOrdersAndDetail_WithStubDB(t *testing.T) {
+	now := time.Now().UTC()
+	rowA := "A"
+	baseState := func() *stubOrgReadDBState {
+		return &stubOrgReadDBState{
+			scopedOrganizerIDs: []int64{5},
+			memberExists:       true,
+			memberRole:         "ticketing",
+			memberStatus:       "active",
+			orgStatus:          "active",
+			eventID:            7,
+			eventOrgID:         5,
+			eventStatus:        "ongoing",
+			eventNama:          "Konser Offline FastTix",
+			eventTicketID:      7,
+			venueAreaID:        4,
+			venueID:            10,
+			orders: []stubOrgReadOrderRow{
+				{
+					id:           2,
+					kodeOrder:    "FTX-OFF-002",
+					namaPemesan:  "Andi Wijaya",
+					emailPemesan: "andi@example.com",
+					noHP:         "081234567890",
+					subtotal:     500000,
+					adminFee:     25000,
+					totalHarga:   525000,
+					status:       "paid",
+					salesChannel: "offline",
+					createdBy:    ptrInt64(50),
+					paidAt:       &now,
+					createdAt:    now,
+					updatedAt:    now,
+				},
+			},
+			orderItems: []stubOrgReadOrderItemRow{
+				{
+					id:            21,
+					orderID:       2,
+					eventTicketID: 7,
+					namaTiket:     "Regular - CAT 1",
+					harga:         250000,
+					quantity:      2,
+					subtotal:      500000,
+					createdAt:     now,
+				},
+			},
+			payments: []stubOrgReadPaymentRow{
+				{
+					id:               31,
+					orderID:          2,
+					metodePembayaran: "cash",
+					jumlahBayar:      525000,
+					status:           "verified",
+					createdAt:        now,
+				},
+			},
+			tickets: []stubOrgReadTicketRow{
+				{
+					id:          401,
+					orderItemID: 21,
+					kodeTiket:   "TIX-OFF-1",
+					qrToken:     "11111111-1111-4111-8111-111111111111",
+					status:      "valid",
+					venueSeatID: ptrInt64(88),
+					issuedAt:    &now,
+				},
+			},
+			seats: map[int64]stubOrgReadSeatRow{
+				88: {id: 88, venueAreaID: 4, nomorKursi: "A1", baris: &rowA},
+			},
+		}
+	}
+
+	newApp := func(userID int, role string) *fiber.App {
+		app := fiber.New()
+		app.Use(func(c *fiber.Ctx) error {
+			c.Locals("userID", userID)
+			c.Locals("userRole", role)
+			return c.Next()
+		})
+		app.Get("/api/organizer/orders", GetOrganizerOfflineOrders)
+		app.Get("/api/organizer/orders/:id", GetOrganizerOfflineOrderByID)
+		return app
+	}
+
+	t.Run("organizer without qualifying membership receives empty offline orders list", func(t *testing.T) {
+		st := baseState()
+		st.scopedOrganizerIDs = nil
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders", nil)
+		resp, _ := app.Test(req)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(bodyBytes))
+		}
+		var out struct {
+			Data       []interface{} `json:"data"`
+			Pagination struct {
+				Total int64 `json:"total"`
+			} `json:"pagination"`
+		}
+		if err := json.Unmarshal(bodyBytes, &out); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if len(out.Data) != 0 || out.Pagination.Total != 0 {
+			t.Errorf("expected empty list & total 0, got len=%d total=%d", len(out.Data), out.Pagination.Total)
+		}
+	})
+
+	t.Run("organizer lists scoped offline orders with summary fields", func(t *testing.T) {
+		st := baseState()
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders?status=paid&q=andi", nil)
+		resp, _ := app.Test(req)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(bodyBytes))
+		}
+		if !strings.Contains(strings.ToLower(st.lastCountQuery), "sales_channel") {
+			t.Errorf("expected sales_channel filter in count query, got %q", st.lastCountQuery)
+		}
+		var out struct {
+			Data []struct {
+				ID         int64  `json:"id"`
+				KodeOrder  string `json:"kode_order"`
+				TotalHarga int64  `json:"total_harga"`
+				Status     string `json:"status"`
+				Payment    *struct {
+					MetodePembayaran string `json:"metode_pembayaran"`
+					Status           string `json:"status"`
+				} `json:"payment"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(bodyBytes, &out); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if len(out.Data) != 1 || out.Data[0].KodeOrder != "FTX-OFF-002" || out.Data[0].TotalHarga != 525000 {
+			t.Fatalf("unexpected order list payload: %s", string(bodyBytes))
+		}
+		if out.Data[0].Payment == nil || out.Data[0].Payment.MetodePembayaran != "cash" || out.Data[0].Payment.Status != "verified" {
+			t.Errorf("expected verified cash payment in summary, got %+v", out.Data[0].Payment)
+		}
+	})
+
+	t.Run("organizer filtering by foreign event_id is forbidden 403", func(t *testing.T) {
+		st := baseState()
+		st.memberExists = false
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders?event_id=7", nil)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusForbidden {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, expected 403, body = %s", resp.StatusCode, string(b))
+		}
+	})
+
+	t.Run("detail returns 404 for missing or online order", func(t *testing.T) {
+		st := baseState()
+		st.orders[0].salesChannel = "online"
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders/2", nil)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusNotFound {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, expected 404, body = %s", resp.StatusCode, string(b))
+		}
+	})
+
+	t.Run("finance role rejected 403 on offline order detail", func(t *testing.T) {
+		st := baseState()
+		st.memberRole = "finance"
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders/2", nil)
+		resp, _ := app.Test(req)
+		if resp.StatusCode != fiber.StatusForbidden {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, expected 403, body = %s", resp.StatusCode, string(b))
+		}
+	})
+
+	t.Run("paid offline order detail returns issued QR tickets and seat assignment for ticketing/admin", func(t *testing.T) {
+		for _, actor := range []struct {
+			id   int
+			role string
+		}{
+			{id: 50, role: "organizer"},
+			{id: 1, role: "admin"},
+		} {
+			st := baseState()
+			setupStubOrgReadDB(t, st)
+
+			app := newApp(actor.id, actor.role)
+			req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders/2", nil)
+			resp, _ := app.Test(req)
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != fiber.StatusOK {
+				t.Fatalf("[%s] status = %d, expected 200, body = %s", actor.role, resp.StatusCode, string(bodyBytes))
+			}
+			var out struct {
+				Data struct {
+					ID      int64  `json:"id"`
+					Status  string `json:"status"`
+					Tickets []struct {
+						KodeTiket  string `json:"kode_tiket"`
+						QRToken    string `json:"qr_token"`
+						NamaTiket  string `json:"nama_tiket"`
+						NomorKursi string `json:"nomor_kursi"`
+						BarisKursi string `json:"baris_kursi"`
+						TipeArea   string `json:"tipe_area"`
+					} `json:"tickets"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(bodyBytes, &out); err != nil {
+				t.Fatalf("[%s] unmarshal error: %v", actor.role, err)
+			}
+			if len(out.Data.Tickets) != 1 || out.Data.Tickets[0].KodeTiket != "TIX-OFF-1" || out.Data.Tickets[0].NomorKursi != "A1" || out.Data.Tickets[0].BarisKursi != "A" || out.Data.Tickets[0].TipeArea != "seating" || out.Data.Tickets[0].NamaTiket != "Regular - CAT 1" {
+				t.Errorf("[%s] unexpected detail tickets: %s", actor.role, string(bodyBytes))
+			}
+		}
+	})
+
+	t.Run("pending offline order detail returns empty tickets list", func(t *testing.T) {
+		st := baseState()
+		st.orders[0].status = "pending"
+		st.orders[0].paidAt = nil
+		st.payments[0].status = "pending"
+		setupStubOrgReadDB(t, st)
+
+		app := newApp(50, "organizer")
+		req := httptest.NewRequest(http.MethodGet, "/api/organizer/orders/2", nil)
+		resp, _ := app.Test(req)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, expected 200, body = %s", resp.StatusCode, string(bodyBytes))
+		}
+		var out struct {
+			Data struct {
+				Status  string        `json:"status"`
+				Tickets []interface{} `json:"tickets"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(bodyBytes, &out); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if out.Data.Status != "pending" || len(out.Data.Tickets) != 0 {
+			t.Errorf("expected pending status and 0 tickets, got %s", string(bodyBytes))
+		}
+	})
+}
